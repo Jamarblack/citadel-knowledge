@@ -2,8 +2,10 @@ import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import { LogOut, User, FileText, CheckCircle, Menu, Printer } from "lucide-react";
 import { supabase } from "@/lib/supabase";
+import { toast } from "sonner";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import SEO from "@/components/SEO";
+import CitadelLoader from "@/components/CitadelLoader";
 import logo from "/school-logo.png";
 import hsignature from "@/assets/HeadTeacherSign.svg";
 import principalSignature from "@/assets/PrincipalStamp.svg";
@@ -45,78 +47,108 @@ const StudentDashboard = () => {
   const [nextTermBegins, setNextTermBegins] = useState("");
   const [classPosition, setClassPosition] = useState({ rank: 0, outOf: 0 });
 
+  // LOADING STATES (drive the CitadelLoader)
+  const [pageLoading, setPageLoading] = useState(true);
+  const [loadSteps, setLoadSteps] = useState<string[]>(["Signing you in"]);
+  const [hasChecked, setHasChecked] = useState(false);
+
   const isSecondary = studentProfile?.current_class?.includes("JSS") || studentProfile?.current_class?.includes("SS");
   // Strictly isolates the Annual Report layout to Secondary Section in the 3rd Term
   const isAnnualReport = selectedTerm === "3rd Term" && isSecondary;
 
-  useEffect(() => { const id = localStorage.getItem('studentId'); if (!id) navigate('/'); fetchInitialData(id!); }, []);
+  useEffect(() => {
+    const id = localStorage.getItem('studentId');
+    if (!id) { navigate('/'); return; }
+    const boot = async () => {
+      try { await fetchInitialData(id); }
+      catch (e) { console.error(e); toast.error("Couldn't load your portal. Please refresh."); }
+      finally { setPageLoading(false); }
+    };
+    boot();
+  }, []);
 
   const fetchInitialData = async (id: string) => { 
+    const step = (t: string) => setLoadSteps(p => [...p, t]);
+
     const { data: settings } = await supabase.from('school_settings').select('*').single(); 
     let currentSession = "2025/2026"; let currentTerm = "2nd Term"; 
     if (settings) { currentSession = settings.current_session; currentTerm = settings.current_term; setSelectedSession(currentSession); setSelectedTerm(currentTerm); } 
     const { data: config } = await supabase.from('school_config').select('*').limit(1).maybeSingle(); 
     if (config) setNextTermBegins(config.next_term_begins); 
+
+    step('Loading your profile');
     const { data: profile } = await supabase.from('students').select('*').eq('id', id).single(); 
-    if (profile) { setStudentProfile(profile); fetchResults(profile.id, currentTerm, currentSession, profile.current_class); } 
+    if (profile) {
+      setStudentProfile(profile);
+      step('Fetching your results');
+      await fetchResults(profile.id, currentTerm, currentSession, profile.current_class);
+    } 
   };
 
   const fetchResults = async (studentId: string, term: string, session: string, studentClass: string) => {
     setLoading(true);
-    
-    // Fetch current term results
-    const { data: resData } = await supabase.from('results').select('*').eq('student_id', studentId).eq('term', term).eq('session', session).eq('status', 'approved');
-    const validResults = (resData || []).filter(r => !(r.ca1_score === 0 && r.ca2_score === 0 && r.exam_score === 0 && r.class_quiz === 0 && r.home_quiz === 0));
-    
-    const isTerm3Sec = term === "3rd Term" && (studentClass.includes("JSS") || studentClass.includes("SS"));
+    try {
+      // Fetch current term results
+      const { data: resData, error: resError } = await supabase.from('results').select('*').eq('student_id', studentId).eq('term', term).eq('session', session).eq('status', 'approved');
+      if (resError) throw resError;
+      const validResults = (resData || []).filter(r => !(r.ca1_score === 0 && r.ca2_score === 0 && r.exam_score === 0 && r.class_quiz === 0 && r.home_quiz === 0));
+      
+      const isTerm3Sec = term === "3rd Term" && (studentClass.includes("JSS") || studentClass.includes("SS"));
 
-    const recalculatedResults = validResults.map(res => {
-        const term3Sum = (Number(res.class_quiz) || 0) + (Number(res.home_quiz) || 0) + (Number(res.ca1_score) || 0) + (Number(res.ca2_score) || 0) + (Number(res.exam_score) || 0);
-        
-        let cumTotal = term3Sum;
-        let cumAvg = term3Sum;
-        let t1Total = 0;
-        let t2Total = 0;
+      const recalculatedResults = validResults.map(res => {
+          const term3Sum = (Number(res.class_quiz) || 0) + (Number(res.home_quiz) || 0) + (Number(res.ca1_score) || 0) + (Number(res.ca2_score) || 0) + (Number(res.exam_score) || 0);
+          
+          let cumTotal = term3Sum;
+          let cumAvg = term3Sum;
+          let t1Total = 0;
+          let t2Total = 0;
 
-        if (isTerm3Sec) {
-            // Read EXACTLY what the teacher manually typed into the upload sheet from the DB row!
-            t1Total = Number(res.t1_total) || 0;
-            t2Total = Number(res.t2_total) || 0;
-            cumTotal = t1Total + t2Total + term3Sum;
-            // Calculate to 2 decimal places perfectly
-            cumAvg = Math.round((cumTotal / 3) * 100) / 100;
-        }
+          if (isTerm3Sec) {
+              // Read EXACTLY what the teacher manually typed into the upload sheet from the DB row!
+              t1Total = Number(res.t1_total) || 0;
+              t2Total = Number(res.t2_total) || 0;
+              cumTotal = t1Total + t2Total + term3Sum;
+              // Calculate to 2 decimal places perfectly
+              cumAvg = Math.round((cumTotal / 3) * 100) / 100;
+          }
 
-        return { ...res, computedTotal: term3Sum, t1Total, t2Total, cumTotal, cumAvg };
-    });
-    setResults(recalculatedResults);
-    
-    const { data: repData } = await supabase.from('term_reports').select('*').eq('student_id', studentId).eq('term', term).eq('session', session).limit(1);
-    setReportDetails(repData?.[0] || null);
+          return { ...res, computedTotal: term3Sum, t1Total, t2Total, cumTotal, cumAvg };
+      });
+      setResults(recalculatedResults);
+      
+      const { data: repData } = await supabase.from('term_reports').select('*').eq('student_id', studentId).eq('term', term).eq('session', session).limit(1);
+      setReportDetails(repData?.[0] || null);
 
-    if (studentClass) {
-       // Fetch class data to calculate rankings
-       const { data: allClassData } = await supabase.from('results').select('student_id, subject, class_quiz, home_quiz, ca1_score, ca2_score, exam_score, t1_total, t2_total').eq('class_level', studentClass).eq('term', term).eq('session', session).eq('status', 'approved');
-       
-       if (allClassData) {
-         const studentStats: Record<string, { total: number }> = {};
-         allClassData.forEach(r => {
-            const term3Sum = (Number(r.class_quiz) || 0) + (Number(r.home_quiz) || 0) + (Number(r.ca1_score) || 0) + (Number(r.ca2_score) || 0) + (Number(r.exam_score) || 0);
-            
-            // Rank by cumulative average in 3rd term secondary, otherwise rank by standard term total
-            const gradingScore = isTerm3Sec ? (Number(r.t1_total || 0) + Number(r.t2_total || 0) + term3Sum) / 3 : term3Sum;
+      if (studentClass) {
+         // Fetch class data to calculate rankings
+         const { data: allClassData } = await supabase.from('results').select('student_id, subject, class_quiz, home_quiz, ca1_score, ca2_score, exam_score, t1_total, t2_total').eq('class_level', studentClass).eq('term', term).eq('session', session).eq('status', 'approved');
+         
+         if (allClassData) {
+           const studentStats: Record<string, { total: number }> = {};
+           allClassData.forEach(r => {
+              const term3Sum = (Number(r.class_quiz) || 0) + (Number(r.home_quiz) || 0) + (Number(r.ca1_score) || 0) + (Number(r.ca2_score) || 0) + (Number(r.exam_score) || 0);
+              
+              // Rank by cumulative average in 3rd term secondary, otherwise rank by standard term total
+              const gradingScore = isTerm3Sec ? (Number(r.t1_total || 0) + Number(r.t2_total || 0) + term3Sum) / 3 : term3Sum;
 
-            if (term3Sum > 0 && !isExcludedFromTotal(r.subject, studentClass)) { 
-                if (!studentStats[r.student_id]) studentStats[r.student_id] = { total: 0 };
-                studentStats[r.student_id].total += gradingScore; 
-            }
-         });
-         const ranked = Object.entries(studentStats).map(([id, stats]) => ({ id, total: stats.total })).sort((a, b) => b.total - a.total);
-         const myRankIndex = ranked.findIndex(r => r.id === studentId);
-         setClassPosition({ rank: myRankIndex !== -1 ? myRankIndex + 1 : 0, outOf: ranked.length });
-       }
+              if (term3Sum > 0 && !isExcludedFromTotal(r.subject, studentClass)) { 
+                  if (!studentStats[r.student_id]) studentStats[r.student_id] = { total: 0 };
+                  studentStats[r.student_id].total += gradingScore; 
+              }
+           });
+           const ranked = Object.entries(studentStats).map(([id, stats]) => ({ id, total: stats.total })).sort((a, b) => b.total - a.total);
+           const myRankIndex = ranked.findIndex(r => r.id === studentId);
+           setClassPosition({ rank: myRankIndex !== -1 ? myRankIndex + 1 : 0, outOf: ranked.length });
+         }
+      }
+    } catch (e: any) {
+      console.error(e);
+      setResults([]);
+      toast.error("Couldn't load your result: " + e.message);
+    } finally {
+      setHasChecked(true);
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   const getGradeAndRemark = (score: number, studentClass: string = '') => {
@@ -159,12 +191,28 @@ const StudentDashboard = () => {
 
       <main className="flex-1 h-[calc(100vh-76px)] md:h-screen overflow-y-auto">
         <div className="p-4 md:p-8 max-w-5xl mx-auto">
+           {pageLoading ? (
+             <CitadelLoader block theme="red" label="Getting your portal ready…" steps={loadSteps} />
+           ) : (
+           <>
            {activeTab === 'result' && (
              <div className="animate-in fade-in space-y-6">
                 <div className="flex flex-col md:flex-row justify-between md:items-end gap-4 print-hide"> <div> <h1 className="text-3xl md:text-4xl font-black text-gray-900 tracking-tight">Result Checker</h1> <p className="text-gray-500 font-medium mt-1">View and print your official termly report card.</p> </div> </div>
-                <div className="bg-white p-4 md:p-6 rounded-2xl shadow-sm border-l-4 border-[#FFD700] flex flex-col md:flex-row gap-4 items-end print-hide"> <div className="w-full md:flex-1"><label className="text-xs font-black text-gray-400 uppercase tracking-widest mb-2 block">Session</label><select value={selectedSession} onChange={(e) => setSelectedSession(e.target.value)} className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl font-bold text-gray-900 outline-none"><option>2025/2026</option><option>2024/2025</option></select></div> <div className="w-full md:flex-1"><label className="text-xs font-black text-gray-400 uppercase tracking-widest mb-2 block">Term</label><select value={selectedTerm} onChange={(e) => setSelectedTerm(e.target.value)} className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl font-bold text-gray-900 outline-none"><option>1st Term</option><option>2nd Term</option><option>3rd Term</option></select></div> <button onClick={() => fetchResults(studentProfile.id, selectedTerm, selectedSession, studentProfile.current_class)} disabled={loading} className="w-full md:w-auto px-8 py-3 bg-red-600 text-white font-black rounded-xl shadow-lg hover:bg-red-700 transition-all uppercase tracking-wider">{loading ? 'Checking...' : 'Check Result'}</button> </div>
+                <div className="bg-white p-4 md:p-6 rounded-2xl shadow-sm border-l-4 border-[#FFD700] flex flex-col md:flex-row gap-4 items-end print-hide"> <div className="w-full md:flex-1"><label className="text-xs font-black text-gray-400 uppercase tracking-widest mb-2 block">Session</label><select value={selectedSession} onChange={(e) => setSelectedSession(e.target.value)} className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl font-bold text-gray-900 outline-none"><option>2025/2026</option><option>2024/2025</option></select></div> <div className="w-full md:flex-1"><label className="text-xs font-black text-gray-400 uppercase tracking-widest mb-2 block">Term</label><select value={selectedTerm} onChange={(e) => setSelectedTerm(e.target.value)} className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl font-bold text-gray-900 outline-none"><option>1st Term</option><option>2nd Term</option><option>3rd Term</option></select></div> <button onClick={() => fetchResults(studentProfile.id, selectedTerm, selectedSession, studentProfile.current_class)} disabled={loading || !studentProfile} className="w-full md:w-auto px-8 py-3 bg-red-600 text-white font-black rounded-xl shadow-lg hover:bg-red-700 transition-all uppercase tracking-wider disabled:opacity-50">{loading ? 'Checking...' : 'Check Result'}</button> </div>
 
-                {results.length > 0 && (
+                {loading && (
+                  <div className="print-hide"><CitadelLoader block theme="red" label="Fetching your result…" /></div>
+                )}
+
+                {!loading && hasChecked && results.length === 0 && (
+                  <div className="bg-white p-12 text-center rounded-2xl border border-dashed border-gray-300 text-gray-400 print-hide">
+                    <FileText size={48} className="mx-auto mb-3 opacity-20" />
+                    <p className="font-bold text-gray-500">No approved result found</p>
+                    <p className="text-sm mt-1">for {selectedTerm} {selectedSession}. Check back once your teachers' results have been approved.</p>
+                  </div>
+                )}
+
+                {!loading && results.length > 0 && (
                   <div className="space-y-4">
                     <div className="flex justify-end print-hide"> <button onClick={() => window.print()} className="px-6 py-3 bg-black text-[#FFD700] font-black rounded-xl shadow-lg hover:bg-gray-900 transition-all flex items-center gap-2 uppercase tracking-wider"><Printer size={18}/> Print A4 Report</button> </div>
                     <div id="result-print-area" className="bg-white rounded-xl md:rounded-2xl shadow-xl border border-gray-200 mx-auto w-full max-w-[210mm] relative overflow-hidden md:overflow-visible print:border-none print:shadow-none">
@@ -328,6 +376,8 @@ const StudentDashboard = () => {
              </div>
            )}
            {activeTab === 'profile' && ( <div className="bg-red-700/5 p-6 sm:p-8 md:p-12 text-center rounded-3xl shadow-lg border-t-8 border-slate-800 max-w-xl mx-auto animate-in fade-in print-hide mt-4 md:mt-0"> <div className="w-24 h-24 sm:w-32 sm:h-32 mx-auto bg-[#FFD700] rounded-full flex items-center justify-center mb-6 border-4 border-black overflow-hidden"> {studentProfile?.passport_url ? <img src={studentProfile.passport_url} className="w-full h-full object-cover"/> : <span className="text-4xl sm:text-5xl text-black font-black">{studentProfile?.full_name?.[0]}</span>} </div> <h2 className="text-2xl sm:text-3xl font-black text-gray-900">{studentProfile?.full_name}</h2> <p className="text-[#FFD700] font-black text-xs sm:text-sm uppercase tracking-widest mt-3 bg-black py-1.5 px-6 rounded-full inline-block shadow-md">{studentProfile?.current_class}</p> <div className="mt-8 sm:mt-10 text-left space-y-4"> <div className="bg-gray-50 p-4 sm:p-5 rounded-xl border border-gray-200 border-l-4 border-l-black"> <p className="text-[10px] sm:text-xs font-black text-gray-400 uppercase tracking-widest mb-1">Admission Number</p> <p className="font-black text-red-600 text-lg sm:text-xl font-mono truncate">{studentProfile?.admission_number}</p> </div> <div className="bg-gray-50 p-4 sm:p-5 rounded-xl border border-gray-200 border-l-4 border-l-black grid grid-cols-2 gap-4"> <div> <p className="text-[10px] sm:text-xs font-black text-gray-400 uppercase tracking-widest mb-1">Gender</p> <p className="font-black text-gray-900 truncate">{studentProfile?.gender || 'N/A'}</p> </div> <div> <p className="text-[10px] sm:text-xs font-black text-gray-400 uppercase tracking-widest mb-1">Date of Birth</p> <p className="font-black text-gray-900 truncate">{studentProfile?.dob || 'N/A'}</p> </div> </div> <div className="bg-[#FFD700]/10 p-4 sm:p-5 rounded-xl border border-[#FFD700] border-l-4 border-l-red-600"> <p className="text-[10px] sm:text-xs font-black text-red-600 uppercase tracking-widest mb-1">Parent Phone / Emergency</p> <p className="font-black text-gray-900 text-lg sm:text-xl truncate">{studentProfile?.parent_phone}</p> </div> </div> </div> )}
+           </>
+           )}
         </div>
       </main>
     </div>
