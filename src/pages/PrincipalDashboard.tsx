@@ -10,6 +10,9 @@ import { supabase } from "@/lib/supabase";
 import { toast } from "sonner";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import SEO from "@/components/SEO";
+import CitadelLoader from "@/components/CitadelLoader";
+import CitadelHoldButton from "@/components/CitadelHoldButton";
+import CitadelStatus, { InlineStatus, useActionStatus } from "@/components/CitadelStatus";
 import logo from "/school-logo.png";
 
 type ResultBatch = { id: string; class_level: string; subject: string; teacher_name: string; student_count: number; results: any[]; };
@@ -52,9 +55,14 @@ const PrincipalDashboard = () => {
   
   const [selectedBatch, setSelectedBatch] = useState<ResultBatch | null>(null); 
   const [selectedApprovedBatch, setSelectedApprovedBatch] = useState<ResultBatch | null>(null); 
-  const [confirmAction, setConfirmAction] = useState<'approve' | 'reject' | null>(null); 
   const [loading, setLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
+
+  // LOADING STATES (drive the CitadelLoader)
+  const [pageLoading, setPageLoading] = useState(true);
+  const [loadSteps, setLoadSteps] = useState<string[]>(["Signing you in"]);
+  const [pendingLoading, setPendingLoading] = useState(true);
+  const [approvedLoading, setApprovedLoading] = useState(true);
 
   const [studentSearch, setStudentSearch] = useState("");
   const [studentClassFilter, setStudentClassFilter] = useState("All");
@@ -74,12 +82,29 @@ const PrincipalDashboard = () => {
   const [broadsheetTerm, setBroadsheetTerm] = useState("");
   const [broadsheetSubjects, setBroadsheetSubjects] = useState<string[]>([]);
   const [loadingBroadsheet, setLoadingBroadsheet] = useState(false);
-  const [formTeacherName, setFormTeacherName] = useState(""); 
+  const [formTeacherName, setFormTeacherName] = useState("");
+  const termStatus = useActionStatus();
+  const resumeStatus = useActionStatus();
+  const [promoProgress, setPromoProgress] = useState<{ label: string; state: 'pending' | 'running' | 'done' | 'failed' }[]>([]); 
 
+  // INITIAL BOOT: each stage ticks off in the loader
   useEffect(() => {
     const id = localStorage.getItem('staffId');
-    if (!id) navigate('/');
-    fetchProfile(id!); fetchStats(); fetchStudents(); fetchTeachers(); fetchPendingResults(); fetchApprovedResults(); fetchConfig(); fetchUpdates(); fetchSettings();
+    if (!id) { navigate('/'); return; }
+    const boot = async () => {
+      const step = (t: string) => setLoadSteps(p => [...p, t]);
+      try {
+        await fetchProfile(id);
+        step('Loading students & teachers');
+        await Promise.all([fetchStats(), fetchStudents(), fetchTeachers()]);
+        step('Loading results');
+        await Promise.all([fetchPendingResults(), fetchApprovedResults()]);
+        step('Loading term, news & settings');
+        await Promise.all([fetchConfig(), fetchUpdates(), fetchSettings()]);
+      } catch (err) { console.error(err); }
+      finally { setPageLoading(false); }
+    };
+    boot();
   }, []);
 
   const fetchProfile = async (id: string) => {
@@ -101,6 +126,7 @@ const PrincipalDashboard = () => {
       setLoading(true); 
 
       try {
+          termStatus.start();
           const { data: existingSettings } = await supabase.from('school_settings').select('id').limit(1).maybeSingle();
 
           if (existingSettings?.id) {
@@ -113,10 +139,10 @@ const PrincipalDashboard = () => {
                   .insert([{ current_session: newGlobalSession, current_term: newGlobalTerm }]);
               if (error) throw error;
           }
-          toast.success("Global Term & Session Updated!"); 
+          toast.success("Global Term & Session Updated!"); termStatus.succeed(); 
           setGlobalSettings({ session: newGlobalSession, term: newGlobalTerm }); 
       } catch (err: any) {
-          toast.error("Failed to update settings: " + err.message);
+          toast.error("Failed to update settings: " + err.message); termStatus.fail();
       } finally {
           setLoading(false); 
       }
@@ -126,23 +152,42 @@ const PrincipalDashboard = () => {
     const { data } = await supabase.from('school_updates').select('*').order('event_date', { ascending: true });
     if (data) setUpdates(data);
   };
+
   const postUpdate = async () => {
     if (!newUpdate.title || !newUpdate.event_date) return toast.error("Please fill all fields");
-    setLoading(true); await supabase.from('school_updates').insert([newUpdate]); setLoading(false);
-    toast.success("Update Posted!"); setNewUpdate({ title: "", category: "Event", event_date: "" }); fetchUpdates();
+    setLoading(true);
+    try {
+      const { error } = await supabase.from('school_updates').insert([newUpdate]);
+      if (error) throw error;
+      toast.success("Update Posted!");
+      setNewUpdate({ title: "", category: "Event", event_date: "" });
+      fetchUpdates();
+    } catch (e: any) { console.error(e); toast.error(e.message); } finally { setLoading(false); }
   };
-  const deleteUpdate = async (id: string) => { await supabase.from('school_updates').delete().eq('id', id); toast.success("Update Removed"); fetchUpdates(); };
+
+  const deleteUpdate = async (id: string) => {
+    const { error } = await supabase.from('school_updates').delete().eq('id', id);
+    if (error) { console.error(error); return toast.error(error.message); }
+    toast.success("Update Removed"); fetchUpdates();
+  };
   
   const fetchConfig = async () => {
     const { data } = await supabase.from('school_config').select('next_term_begins').limit(1).maybeSingle();
     if (data) { setResumptionDate(data.next_term_begins); setNewResumptionDate(data.next_term_begins); }
   };
+
   const updateResumptionDate = async () => {
     if (!newResumptionDate) return;
     setLoading(true);
-    await supabase.from('school_config').upsert({ section_type: 'Secondary', next_term_begins: newResumptionDate }, { onConflict: 'section_type' });
-    await supabase.from('school_config').upsert({ section_type: 'Primary', next_term_begins: newResumptionDate }, { onConflict: 'section_type' });
-    setLoading(false); toast.success("Resumption Date Updated for ALL Students!"); setResumptionDate(newResumptionDate);
+    try {
+      resumeStatus.start();
+      const r1 = await supabase.from('school_config').upsert({ section_type: 'Secondary', next_term_begins: newResumptionDate }, { onConflict: 'section_type' });
+      if (r1.error) throw r1.error;
+      const r2 = await supabase.from('school_config').upsert({ section_type: 'Primary', next_term_begins: newResumptionDate }, { onConflict: 'section_type' });
+      if (r2.error) throw r2.error;
+      toast.success("Resumption Date Updated for ALL Students!"); resumeStatus.succeed();
+      setResumptionDate(newResumptionDate);
+    } catch (e: any) { console.error(e); toast.error(e.message); resumeStatus.fail(); } finally { setLoading(false); }
   };
 
   const handleFileUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -151,11 +196,13 @@ const PrincipalDashboard = () => {
     try {
         const file = event.target.files[0];
         const filePath = `staff_${principalProfile.id}_${Math.random()}.${file.name.split('.').pop()}`;
-        await supabase.storage.from('passports').upload(filePath, file);
+        const up = await supabase.storage.from('passports').upload(filePath, file);
+        if (up.error) throw up.error;
         const { data: { publicUrl } } = supabase.storage.from('passports').getPublicUrl(filePath);
-        await supabase.from('staff').update({ passport_url: publicUrl }).eq('id', principalProfile.id);
+        const { error } = await supabase.from('staff').update({ passport_url: publicUrl }).eq('id', principalProfile.id);
+        if (error) throw error;
         setPrincipalProfile({ ...principalProfile, passport_url: publicUrl }); toast.success("Profile Photo Updated");
-    } catch (e: any) { toast.error("Upload failed"); } finally { setUploading(false); }
+    } catch (e: any) { console.error(e); toast.error("Upload failed: " + e.message); } finally { setUploading(false); }
   };
 
   const fetchStats = async () => {
@@ -172,36 +219,44 @@ const PrincipalDashboard = () => {
     const { data } = await supabase.from('staff').select('*').eq('role', 'Teacher').eq('section', 'Secondary').order('full_name', { ascending: true });
     setTeacherList(data || []);
   };
+
+  // RESULTS: Supabase returns max 1000 rows per request, so page through them
+  // (the old .limit(5000) was silently capped at 1000)
+  const fetchResultRows = async (status: 'pending' | 'approved') => {
+    let all: any[] = [];
+    let offset = 0;
+    let hasMore = true;
+    while (hasMore) {
+      const { data, error } = await supabase.from('results').select('*').eq('status', status).in('class_level', SECONDARY_CLASSES).order('id', { ascending: true }).range(offset, offset + 999);
+      if (error) throw error;
+      if (data && data.length > 0) { all = [...all, ...data]; offset += 1000; if (data.length < 1000) hasMore = false; } else { hasMore = false; }
+    }
+    return all;
+  };
+
+  const groupIntoBatches = (rows: any[]) => {
+    const groups: { [key: string]: ResultBatch } = {};
+    rows.forEach((row) => {
+      if (!row || !row.class_level) return;
+      const key = `${row.class_level}-${row.subject}`;
+      if (!groups[key]) groups[key] = { id: key, class_level: row.class_level, subject: row.subject || 'Unknown Subject', teacher_name: row.teacher_name || 'Unknown', student_count: 0, results: [] };
+      groups[key].results.push(row); groups[key].student_count++;
+    });
+    return Object.values(groups).sort((a, b) => a.class_level.localeCompare(b.class_level));
+  };
   
   const fetchPendingResults = async () => {
-    try {
-      const { data } = await supabase.from('results').select('*').eq('status', 'pending').in('class_level', SECONDARY_CLASSES).order('class_level').limit(5000);
-      if (!data) return;
-      const groups: { [key: string]: ResultBatch } = {};
-      data.forEach((row) => {
-        if (!row || !row.class_level) return; 
-        
-        const key = `${row.class_level}-${row.subject}`;
-        if (!groups[key]) groups[key] = { id: key, class_level: row.class_level, subject: row.subject || 'Unknown Subject', teacher_name: row.teacher_name || 'Unknown', student_count: 0, results: [] };
-        groups[key].results.push(row); groups[key].student_count++;
-      });
-      setPendingBatches(Object.values(groups));
-    } catch (err) { console.error(err); }
+    setPendingLoading(true);
+    try { setPendingBatches(groupIntoBatches(await fetchResultRows('pending'))); }
+    catch (err) { console.error(err); }
+    finally { setPendingLoading(false); }
   };
 
   const fetchApprovedResults = async () => {
-    try {
-      const { data } = await supabase.from('results').select('*').eq('status', 'approved').in('class_level', SECONDARY_CLASSES).order('class_level').limit(5000);
-      if (!data) return;
-      const groups: { [key: string]: ResultBatch } = {};
-      data.forEach((row) => {
-        if (!row || !row.class_level) return;
-        const key = `${row.class_level}-${row.subject}`;
-        if (!groups[key]) groups[key] = { id: key, class_level: row.class_level, subject: row.subject || 'Unknown Subject', teacher_name: row.teacher_name || 'Unknown', student_count: 0, results: [] };
-        groups[key].results.push(row); groups[key].student_count++;
-      });
-      setApprovedBatches(Object.values(groups));
-    } catch (err) { console.error(err); }
+    setApprovedLoading(true);
+    try { setApprovedBatches(groupIntoBatches(await fetchResultRows('approved'))); }
+    catch (err) { console.error(err); }
+    finally { setApprovedLoading(false); }
   };
 
   useEffect(() => {
@@ -212,17 +267,26 @@ const PrincipalDashboard = () => {
     if (!broadsheetClass) return toast.error("Please select a class first.");
     if (!broadsheetTerm) return toast.error("Please select a term first.");
     setLoadingBroadsheet(true);
+    setBroadsheetData([]);
 
-    const { data: formTeacher } = await supabase.from('staff').select('full_name').eq('assigned_class', broadsheetClass).maybeSingle();
-    setFormTeacherName(formTeacher?.full_name || 'Class Teacher');
+    try {
+      const { data: formTeacher } = await supabase.from('staff').select('full_name').eq('assigned_class', broadsheetClass).maybeSingle();
+      setFormTeacherName(formTeacher?.full_name || 'Class Teacher');
 
-    const isJunior = JUNIOR_CLASSES.includes(broadsheetClass);
+      const isJunior = JUNIOR_CLASSES.includes(broadsheetClass);
 
-    const { data, error } = await supabase.from('results').select('*').eq('class_level', broadsheetClass).eq('status', 'approved').eq('term', broadsheetTerm).eq('session', globalSettings.session);
-    
-    if (error) {
-      toast.error("Failed to load broadsheet.");
-    } else if (data) {
+      let data: any[] = [];
+      let offset = 0;
+      let hasMore = true;
+      while (hasMore) {
+        const { data: page, error } = await supabase.from('results').select('*')
+          .eq('class_level', broadsheetClass).eq('status', 'approved').eq('term', broadsheetTerm).eq('session', globalSettings.session)
+          .order('id', { ascending: true })
+          .range(offset, offset + 999);
+        if (error) throw error;
+        if (page && page.length > 0) { data = [...data, ...page]; offset += 1000; if (page.length < 1000) hasMore = false; } else { hasMore = false; }
+      }
+
       const studentsMap: any = {};
       const subjectsSet = new Set<string>();
 
@@ -265,8 +329,12 @@ const PrincipalDashboard = () => {
       setBroadsheetData(processedData);
       if(processedData.length > 0) toast.success("Broadsheet Generated!");
       else toast.info("No approved results found for this class yet.");
+    } catch (e: any) {
+      console.error(e);
+      toast.error("Failed to load broadsheet: " + e.message);
+    } finally {
+      setLoadingBroadsheet(false);
     }
-    setLoadingBroadsheet(false);
   };
 
   const downloadBroadsheet = () => {
@@ -326,29 +394,40 @@ const PrincipalDashboard = () => {
   const handleRegisterStaff = async (e: React.FormEvent) => {
     e.preventDefault(); setLoading(true);
     try {
-      const finalClass = staffForm.role === 'Teacher' ? staffForm.assigned_class : null;
-      await supabase.from('staff').insert([{ full_name: staffForm.name, role: staffForm.role, email: staffForm.email, password_text: staffForm.password, assigned_class: finalClass, section: 'Secondary' }]);
+      const finalClass = staffForm.role === 'Teacher' ? (staffForm.assigned_class || null) : null; // "" -> null
+      const { error } = await supabase.from('staff').insert([{ full_name: staffForm.name, role: staffForm.role, email: staffForm.email, password_text: staffForm.password, assigned_class: finalClass, section: 'Secondary' }]);
+      if (error) throw error;
       toast.success(`Staff Created: ${staffForm.name}`); setStaffForm({ name: '', role: 'Teacher', email: '', password: '', section: 'Secondary', assigned_class: '' }); generateStaffPin(); fetchStats(); fetchTeachers();
-    } catch (error: any) { toast.error(error.message); } finally { setLoading(false); }
+    } catch (error: any) { console.error(error); toast.error(error.message); } finally { setLoading(false); }
   };
   const handleRegisterStudent = async (e: React.FormEvent) => {
     e.preventDefault(); setLoading(true);
     try {
-      await supabase.from('students').insert([{ full_name: studentForm.name, gender: studentForm.gender, admission_number: studentForm.admission_no, current_class: studentForm.class, dob: studentForm.dob, parent_phone: studentForm.parent_phone, parent_phone_2: studentForm.parent_phone_2, password_text: studentForm.password }]);
+      const { error } = await supabase.from('students').insert([{ full_name: studentForm.name, gender: studentForm.gender, admission_number: studentForm.admission_no, current_class: studentForm.class, dob: studentForm.dob, parent_phone: studentForm.parent_phone, parent_phone_2: studentForm.parent_phone_2, password_text: studentForm.password }]);
+      if (error) throw error;
       toast.success(`Student Registered: ${studentForm.admission_no}`); setStudentForm({ name: '', gender: '', admission_no: '', class: '', dob: '', parent_phone: '', parent_phone_2: '', password: '' }); generateStudentPin(); fetchStats(); fetchStudents();
-    } catch (error: any) { toast.error(error.message); } finally { setLoading(false); }
+    } catch (error: any) { console.error(error); toast.error(error.message); } finally { setLoading(false); }
   };
 
   const handlePromotion = async () => {
     if (!promoFrom || !promoTo) return toast.error("Please select both classes.");
+    if (promoFrom === promoTo) return toast.error("Source and destination classes are the same.");
     const studentsInClass = studentList.filter(s => s.current_class === promoFrom);
     if (studentsInClass.length === 0) return toast.error(`No students found in ${promoFrom}`);
-    if (!confirm(`Are you sure you want to promote ${studentsInClass.length} students from ${promoFrom} to ${promoTo}?`)) return;
     setLoading(true);
+    setPromoProgress([{ label: `${promoFrom} → ${promoTo} · ${studentsInClass.length} student${studentsInClass.length > 1 ? 's' : ''}`, state: 'running' }]);
     try {
-      await supabase.from('students').update({ current_class: promoTo }).eq('current_class', promoFrom);
-      toast.success(`Successfully promoted students to ${promoTo}!`); setPromoFrom(""); setPromoTo(""); fetchStudents();
-    } catch (error: any) { toast.error(error.message); } finally { setLoading(false); }
+      const { error } = await supabase.from('students').update({ current_class: promoTo }).eq('current_class', promoFrom);
+      if (error) throw error;
+      setPromoProgress(p => p.map(x => ({ ...x, state: 'done' as const })));
+      toast.success(`Successfully promoted students to ${promoTo}!`);
+      setPromoFrom(""); setPromoTo(""); fetchStudents(); fetchStats();
+      setTimeout(() => setPromoProgress([]), 4000);
+    } catch (error: any) {
+      console.error(error);
+      setPromoProgress(p => p.map(x => ({ ...x, state: 'failed' as const })));
+      toast.error(error.message);
+    } finally { setLoading(false); }
   };
 
   const getClassOptions = () => ['JSS 1', 'JSS 2', 'JSS 3', 'SS 1', 'SS 2', 'SS 3', 'Graduated'];
@@ -373,46 +452,56 @@ const PrincipalDashboard = () => {
     b.teacher_name.toLowerCase().includes(approvedSearch.toLowerCase())
   );
 
-  const initiateBatchAction = (action: 'approve' | 'reject') => setConfirmAction(action);
-  const executeBatchAction = async () => {
-    if (!selectedBatch || !confirmAction) return; setLoading(true);
+  const executeBatchAction = async (action: 'approve' | 'reject') => {
+    if (!selectedBatch) return; setLoading(true);
     try {
-      const status = confirmAction === 'approve' ? 'approved' : 'rejected';
+      const status = action === 'approve' ? 'approved' : 'rejected';
       const ids = selectedBatch.results.map(r => r.id);
-      await supabase.from('results').update({ status: status }).in('id', ids);
-      toast.success(`Batch ${status.toUpperCase()} successfully!`); setConfirmAction(null); setSelectedBatch(null); fetchStats(); fetchPendingResults(); fetchApprovedResults();
-    } catch (e: any) { toast.error("Error updating results"); } finally { setLoading(false); }
+      const { error } = await supabase.from('results').update({ status: status }).in('id', ids);
+      if (error) throw error;
+      toast.success(`Batch ${status.toUpperCase()} successfully!`); setSelectedBatch(null); fetchStats(); fetchPendingResults(); fetchApprovedResults();
+    } catch (e: any) { console.error(e); toast.error("Error updating results: " + e.message); } finally { setLoading(false); }
   };
 
   const deleteSingleResult = async (id: string) => {
-    if (!confirm("Are you sure you want to delete this specific student's result?")) return;
     setLoading(true);
-    await supabase.from('results').delete().eq('id', id);
-    toast.success("Result deleted");
-    fetchApprovedResults(); fetchStats();
-    if (selectedApprovedBatch) {
-       setSelectedApprovedBatch({
-         ...selectedApprovedBatch,
-         results: selectedApprovedBatch.results.filter(r => r.id !== id),
-         student_count: selectedApprovedBatch.student_count - 1
-       });
-    }
-    setLoading(false);
+    try {
+      const { error } = await supabase.from('results').delete().eq('id', id);
+      if (error) throw error;
+      toast.success("Result deleted");
+      fetchApprovedResults(); fetchStats();
+      if (selectedApprovedBatch) {
+         setSelectedApprovedBatch({
+           ...selectedApprovedBatch,
+           results: selectedApprovedBatch.results.filter(r => r.id !== id),
+           student_count: selectedApprovedBatch.student_count - 1
+         });
+      }
+    } catch (e: any) { console.error(e); toast.error(e.message); } finally { setLoading(false); }
   };
 
   const deleteBatchResults = async (batch: ResultBatch) => {
-    if (!confirm(`Are you sure you want to completely delete ALL results for ${batch.class_level} ${batch.subject}? This action cannot be undone.`)) return;
     setLoading(true);
-    const ids = batch.results.map(r => r.id);
-    await supabase.from('results').delete().in('id', ids);
-    toast.success("Batch completely deleted!");
-    fetchApprovedResults(); fetchStats();
-    setSelectedApprovedBatch(null);
-    setLoading(false);
+    try {
+      const ids = batch.results.map(r => r.id);
+      const { error } = await supabase.from('results').delete().in('id', ids);
+      if (error) throw error;
+      toast.success("Batch completely deleted!");
+      fetchApprovedResults(); fetchStats();
+      setSelectedApprovedBatch(null);
+    } catch (e: any) { console.error(e); toast.error(e.message); } finally { setLoading(false); }
   };
 
-  const deleteStudent = async (id: string) => { if (!confirm("Delete this student?")) return; await supabase.from('students').delete().eq('id', id); toast.success("Deleted"); fetchStudents(); fetchStats(); };
-  const deleteStaff = async (id: string) => { if (!confirm("Delete this teacher?")) return; await supabase.from('staff').delete().eq('id', id); toast.success("Deleted"); fetchTeachers(); fetchStats(); };
+  const deleteStudent = async (id: string) => {
+    const { error } = await supabase.from('students').delete().eq('id', id);
+    if (error) { console.error(error); return toast.error(error.message); }
+    toast.success("Deleted"); fetchStudents(); fetchStats();
+  };
+  const deleteStaff = async (id: string) => {
+    const { error } = await supabase.from('staff').delete().eq('id', id);
+    if (error) { console.error(error); return toast.error(error.message); }
+    toast.success("Deleted"); fetchTeachers(); fetchStats();
+  };
 
 
 
@@ -421,6 +510,15 @@ const PrincipalDashboard = () => {
 
   const openPendingBatch = (batch: ResultBatch) => setSelectedBatch(batch);
   const openApprovedBatch = (batch: ResultBatch) => setSelectedApprovedBatch(batch);
+
+  const setupChecklist = [
+    { label: 'Set the next-term resumption date', done: !!resumptionDate, tab: 'settings' },
+    { label: 'Register Secondary teachers', done: stats.teachers > 0, tab: 'reg-staff' },
+    { label: 'Register Secondary students', done: stats.students > 0, tab: 'reg-student' },
+    { label: stats.pendingResults > 0 ? `Review pending results (${pendingBatches.length} batches)` : 'Review pending results', done: stats.pendingResults === 0, tab: 'approvals' },
+    { label: 'Post a school news update', done: updates.length > 0, tab: 'updates' },
+  ];
+  const setupDone = setupChecklist.filter(i => i.done).length;
 
   const SidebarContent = () => (
     <div className="h-full flex flex-col text-white">
@@ -460,9 +558,6 @@ const PrincipalDashboard = () => {
     <div className="min-h-screen bg-slate-50 flex font-sans">
       <SEO title="Principal Portal | Citadel" description="Academic Admin" noindex={true} />
       
-      {confirmAction && selectedBatch && (
-        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in"><div className="bg-white rounded-2xl shadow-2xl max-w-sm w-full p-6 animate-in zoom-in-95"><div className={`w-12 h-12 rounded-full flex items-center justify-center mx-auto mb-4 ${confirmAction === 'approve' ? 'bg-blue-100 text-blue-600' : 'bg-red-100 text-red-600'}`}>{confirmAction === 'approve' ? <CheckCircle size={28} /> : <AlertTriangle size={28} />}</div><h3 className="text-xl font-bold text-center text-gray-900 mb-2">{confirmAction === 'approve' ? 'Approve Results?' : 'Reject Results?'}</h3><p className="text-center text-gray-500 text-sm mb-6">Are you sure you want to <strong>{confirmAction.toUpperCase()}</strong> the {selectedBatch.subject} results?</p><div className="grid grid-cols-2 gap-3"><button onClick={() => setConfirmAction(null)} className="py-3 px-4 rounded-xl border border-gray-200 font-bold text-gray-600 hover:bg-gray-50">Cancel</button><button onClick={executeBatchAction} disabled={loading} className={`py-3 px-4 rounded-xl font-bold text-white shadow-lg flex items-center justify-center gap-2 ${confirmAction === 'approve' ? 'bg-blue-600 hover:bg-blue-700' : 'bg-red-600 hover:bg-red-700'}`}>{loading ? 'Processing...' : `Yes, ${confirmAction === 'approve' ? 'Approve' : 'Reject'}`}</button></div></div></div>
-      )}
 
       {selectedBatch && (() => {
         const showBreakdown = isThirdTermSecondaryBatch(selectedBatch);
@@ -542,7 +637,7 @@ const PrincipalDashboard = () => {
               </div>
               <div className="mt-8 flex justify-end"><div className="text-right border-t-2 border-gray-300 pt-2 px-4"><p className="text-xs text-gray-500 uppercase font-bold tracking-widest">Uploaded By</p><p className="text-lg font-serif font-bold text-[#1e3a8a]">{selectedBatch.teacher_name}</p><p className="text-xs text-gray-400 italic">Subject Teacher</p></div></div>
             </div>
-            <div className="p-6 bg-white border-t flex justify-end gap-4 shrink-0"><button onClick={() => initiateBatchAction('reject')} disabled={loading} className="px-6 py-3 bg-red-100 text-red-700 font-bold rounded-xl hover:bg-red-200 transition-colors">Reject Batch</button><button onClick={() => initiateBatchAction('approve')} disabled={loading} className="px-6 py-3 bg-[#1e3a8a] text-white font-bold rounded-xl hover:bg-blue-900 shadow-lg transition-all flex items-center gap-2"><CheckCircle size={18}/> Approve Batch</button></div>
+            <div className="p-6 bg-white border-t flex justify-end gap-4 shrink-0"><CitadelHoldButton variant="danger" size="md" disabled={loading} icon={<XCircle size={16} />} hint="Press and hold to reject this batch" doneLabel="Rejected" onHold={() => executeBatchAction('reject')}>Hold to reject</CitadelHoldButton><CitadelHoldButton variant="blue" size="md" disabled={loading} icon={<CheckCircle size={16} />} hint="Press and hold to approve this batch" doneLabel="Approved" onHold={() => executeBatchAction('approve')}>Hold to approve</CitadelHoldButton></div>
           </div>
         </div>
         );
@@ -619,7 +714,7 @@ const PrincipalDashboard = () => {
                               <td className={`p-4 text-center font-bold ${res.total_score < 40 ? 'text-red-500' : 'text-green-600'}`}>{res.grade}</td>
                             </>
                           )}
-                          <td className="p-4 text-center"><button onClick={() => deleteSingleResult(res.id)} className="text-red-400 hover:text-red-600 hover:bg-red-50 p-2 rounded"><Trash2 size={16} /></button></td>
+                          <td className="p-4 text-center"><CitadelHoldButton size="sm" icon={<Trash2 size={14} />} disabled={loading} hint="Press and hold to delete this result" doneLabel="Deleted" onHold={() => deleteSingleResult(res.id)}>Hold</CitadelHoldButton></td>
                         </tr>
                       );
                     })}
@@ -627,7 +722,7 @@ const PrincipalDashboard = () => {
                 </table>
               </div>
             </div>
-            <div className="p-6 bg-red-50 border-t border-red-100 flex justify-between items-center shrink-0"><p className="text-xs text-red-400 max-w-sm">Warning: Deleting the batch removes all results permanently.</p><button onClick={() => deleteBatchResults(selectedApprovedBatch)} disabled={loading} className="px-6 py-3 bg-red-600 text-white font-bold rounded-xl hover:bg-red-700 shadow flex items-center gap-2"><Trash2 size={18}/> Delete Entire Batch</button></div>
+            <div className="p-6 bg-red-50 border-t border-red-100 flex justify-between items-center shrink-0"><p className="text-xs text-red-400 max-w-sm">Warning: Deleting the batch removes all results permanently.</p><CitadelHoldButton size="lg" holdTime={2000} icon={<Trash2 size={18} />} disabled={loading} hint="Press and hold to delete the entire batch" doneLabel="Batch deleted" onHold={() => deleteBatchResults(selectedApprovedBatch)}>Hold to delete entire batch</CitadelHoldButton></div>
           </div>
         </div>
         );
@@ -640,10 +735,25 @@ const PrincipalDashboard = () => {
         <header className="lg:hidden p-4 bg-white border-b flex justify-between items-center sticky top-0 z-20"><button onClick={() => setIsMobileMenuOpen(true)}><Menu className="text-blue-900" /></button><span className="font-bold text-blue-900 text-lg"> <img src={logo} alt="School Logo" className="w-8 h-8 inline-block mr-2" /> Principal Portal</span></header>
 
         <div className="p-6 md:p-10 max-w-7xl mx-auto">
+          {pageLoading ? (
+            <CitadelLoader block theme="blue" label="Getting your dashboard ready…" steps={loadSteps} />
+          ) : (
+          <>
           {activeTab === 'overview' && (
             <div className="animate-in fade-in space-y-6">
               <h1 className="text-2xl font-bold text-gray-800">Dashboard Overview</h1>
               <div className="grid grid-cols-1 md:grid-cols-3 gap-6"><div className="bg-white p-6 rounded-2xl shadow-sm border border-blue-100"><h3 className="text-gray-500 font-bold text-sm uppercase">Students (Sec)</h3><p className="text-4xl font-bold text-blue-900 mt-2">{stats.students}</p></div><div className="bg-white p-6 rounded-2xl shadow-sm border border-blue-100"><h3 className="text-gray-500 font-bold text-sm uppercase">Teachers (Sec)</h3><p className="text-4xl font-bold text-blue-900 mt-2">{stats.teachers}</p></div><div className="bg-white p-6 rounded-2xl shadow-sm border border-blue-100"><h3 className="text-gray-500 font-bold text-sm uppercase">Pending Approvals</h3><p className="text-4xl font-bold text-orange-500 mt-2">{stats.pendingResults}</p></div></div>
+              <div className="bg-white p-6 rounded-2xl shadow-sm border border-blue-100">
+                <div className="flex items-center justify-between mb-4"><h3 className="font-bold text-gray-800">Term Checklist</h3><span className="text-xs font-bold text-gray-400">{setupDone} of {setupChecklist.length} done</span></div>
+                <div className="space-y-1">
+                  {setupChecklist.map(item => (
+                    <button key={item.label} onClick={() => setActiveTab(item.tab)} className="w-full text-left flex items-center justify-between hover:bg-blue-50/50 rounded-lg px-2 py-2 transition-colors">
+                      <CitadelStatus theme="blue" size={20} fontSize={14} status={item.done ? 'done' : 'pending'} label={item.label} strike />
+                      {!item.done && <span className="text-xs font-bold text-blue-700">Open →</span>}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
           )}
 
@@ -659,13 +769,15 @@ const PrincipalDashboard = () => {
                   <input type="text" placeholder="Search by class, subject, or teacher..." value={pendingSearch} onChange={e => setPendingSearch(e.target.value)} className="w-full pl-12 p-2 bg-transparent outline-none text-gray-700 font-medium" />
                </div>
                
-               {filteredPendingBatches.length > 0 ? (
+               {pendingLoading ? (
+                 <CitadelLoader block theme="blue" label="Loading pending results…" />
+               ) : filteredPendingBatches.length > 0 ? (
                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
                    {filteredPendingBatches.map(batch => (
                      <div key={batch.id} onClick={() => openPendingBatch(batch)} className="bg-white border border-gray-200 p-6 rounded-2xl shadow-sm hover:shadow-md hover:border-blue-300 transition-all cursor-pointer group">
                        <div className="flex justify-between items-start mb-4">
                          <div className="w-12 h-12 rounded-xl bg-blue-50 flex items-center justify-center text-blue-600 group-hover:bg-blue-600 group-hover:text-white transition-colors"><FileCheck size={24} /></div>
-                         <span className="text-xs font-bold bg-orange-100 text-orange-700 px-2 py-1 rounded">Pending</span>
+                         <CitadelStatus theme="blue" color="#c2410c" status="pending" size={16} fontSize={12} label="Pending" />
                        </div>
                        <h3 className="text-lg font-bold text-gray-800">{batch.subject}</h3>
                        <p className="text-sm font-medium text-gray-500 mb-4">{batch.class_level}</p>
@@ -700,13 +812,15 @@ const PrincipalDashboard = () => {
                   <input type="text" placeholder="Search by class, subject, or teacher..." value={approvedSearch} onChange={e => setApprovedSearch(e.target.value)} className="w-full pl-12 p-2 bg-transparent outline-none text-gray-700 font-medium" />
                </div>
 
-               {filteredApprovedBatches.length > 0 ? (
+               {approvedLoading ? (
+                 <CitadelLoader block theme="blue" label="Loading approved results…" />
+               ) : filteredApprovedBatches.length > 0 ? (
                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
                    {filteredApprovedBatches.map(batch => (
                      <div key={batch.id} onClick={() => openApprovedBatch(batch)} className="bg-white border border-gray-200 p-6 rounded-2xl shadow-sm hover:shadow-md hover:border-green-300 transition-all cursor-pointer group">
                        <div className="flex justify-between items-start mb-4">
                          <div className="w-12 h-12 rounded-xl bg-green-50 flex items-center justify-center text-green-600 group-hover:bg-green-600 group-hover:text-white transition-colors"><FileCheck size={24} /></div>
-                         <span className="text-xs font-bold bg-green-100 text-green-700 px-2 py-1 rounded">Approved</span>
+                         <CitadelStatus theme="blue" status="done" size={16} fontSize={12} label="Approved" />
                        </div>
                        <h3 className="text-lg font-bold text-gray-800">{batch.subject}</h3>
                        <p className="text-sm font-medium text-gray-500 mb-4">{batch.class_level}</p>
@@ -770,6 +884,10 @@ const PrincipalDashboard = () => {
                     ? `Junior Secondary average is calculated over the standard ${JSS_SUBJECT_COUNT} subjects (Total ÷ ${JSS_MAX_TOTAL}), so it stays accurate even before every subject is approved.`
                     : `Senior Secondary average is calculated only over this student's own uploaded subjects (electives vary per student), so there's no class-wide position.`}
                 </p>
+              )}
+
+              {loadingBroadsheet && (
+                <div className="print-hide"><CitadelLoader block theme="blue" label="Building broadsheet…" /></div>
               )}
 
               {broadsheetData.length > 0 && (
@@ -858,7 +976,24 @@ const PrincipalDashboard = () => {
               <div className="bg-white p-8 rounded-2xl shadow-sm border border-blue-100 max-w-2xl">
                 <div className="flex items-center gap-3 mb-6"><div className="w-12 h-12 rounded-full bg-blue-50 flex items-center justify-center text-blue-600"><TrendingUp size={24}/></div><div><h3 className="font-bold text-gray-800 text-lg">Class Promotion</h3><p className="text-sm text-gray-500">Move an entire class to the next level.</p></div></div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6 items-end"><div className="space-y-2"><label className="text-sm font-bold text-gray-700">From Class</label><select value={promoFrom} onChange={e=>setPromoFrom(e.target.value)} className="w-full p-3 bg-gray-50 border rounded-xl outline-none focus:border-blue-500"><option value="">Select Class</option>{getClassOptions().map(c=><option key={c}>{c}</option>)}</select></div><div className="space-y-2"><label className="text-sm font-bold text-gray-700">To Class</label><select value={promoTo} onChange={e=>setPromoTo(e.target.value)} className="w-full p-3 bg-gray-50 border rounded-xl outline-none focus:border-blue-500"><option value="">Select Destination</option>{getClassOptions().map(c=><option key={c}>{c}</option>)}</select></div></div>
-                <button onClick={handlePromotion} disabled={loading} className="w-full mt-8 py-4 bg-blue-600 text-white font-bold rounded-xl shadow-lg hover:bg-blue-700 transition-all">{loading ? 'Promoting...' : 'Promote Students'}</button>
+                {promoFrom && promoTo && promoFrom !== promoTo && (
+                  <p className="mt-6 text-sm text-gray-600">Review: <strong>{studentList.filter(s => s.current_class === promoFrom).length}</strong> student(s) in <strong>{promoFrom}</strong> will move to <strong>{promoTo}</strong>.</p>
+                )}
+                {promoProgress.length > 0 && (
+                  <div className="mt-4 space-y-3">
+                    {promoProgress.map(p => (<div key={p.label}><CitadelStatus theme="blue" status={p.state} label={p.label} /></div>))}
+                  </div>
+                )}
+                <CitadelHoldButton
+                  variant="blue" size="lg" className="w-full mt-6" holdTime={2000}
+                  icon={<TrendingUp size={18} />}
+                  disabled={loading || !promoFrom || !promoTo}
+                  hint="Press and hold to confirm the promotion"
+                  doneLabel="Promoted"
+                  onHold={handlePromotion}
+                >
+                  Hold to promote students
+                </CitadelHoldButton>
               </div>
             </div>
           )}
@@ -901,7 +1036,7 @@ const PrincipalDashboard = () => {
             <div className="space-y-6 animate-in fade-in">
                 <h1 className="text-2xl font-bold text-gray-800">Manage News & Updates</h1>
                 <div className="bg-white p-6 rounded-2xl shadow-sm border border-blue-100 flex flex-col md:flex-row gap-4 items-end"><div className="w-full"><label className="text-xs font-bold text-gray-400 uppercase">Title</label><input type="text" className="w-full p-3 bg-gray-50 border rounded-xl" placeholder="e.g. Inter-House Sports" value={newUpdate.title} onChange={e => setNewUpdate({...newUpdate, title: e.target.value})} /></div><div className="w-full md:w-48"><label className="text-xs font-bold text-gray-400 uppercase">Category</label><select className="w-full p-3 bg-gray-50 border rounded-xl" value={newUpdate.category} onChange={e => setNewUpdate({...newUpdate, category: e.target.value})}><option>Event</option><option>Holiday</option><option>Admission</option><option>News</option></select></div><div className="w-full md:w-48"><label className="text-xs font-bold text-gray-400 uppercase">Date</label><input type="date" className="w-full p-3 bg-gray-50 border rounded-xl" value={newUpdate.event_date} onChange={e => setNewUpdate({...newUpdate, event_date: e.target.value})} /></div><button onClick={postUpdate} disabled={loading} className="px-6 py-3 bg-blue-600 text-white font-bold rounded-xl hover:bg-blue-700 flex items-center gap-2">{loading ? 'Posting...' : <><Plus size={18}/> Post</>}</button></div>
-                <div className="bg-white rounded-2xl shadow-sm border border-blue-100 overflow-hidden"><table className="w-full text-left text-sm"><thead className="bg-blue-50 text-blue-900 border-b border-blue-100"><tr><th className="p-4">Title</th><th className="p-4">Category</th><th className="p-4">Date</th><th className="p-4 text-right">Action</th></tr></thead><tbody className="divide-y divide-blue-50">{updates.map(update => (<tr key={update.id} className="hover:bg-blue-50/50"><td className="p-4 font-bold">{update.title}</td><td className="p-4"><span className="bg-blue-100 text-blue-800 px-2 py-1 rounded text-xs font-bold">{update.category}</span></td><td className="p-4 text-gray-500">{new Date(update.event_date).toDateString()}</td><td className="p-4 text-right"><button onClick={() => deleteUpdate(update.id)} className="text-red-500 hover:bg-red-50 p-2 rounded-lg transition-colors"><Trash2 size={18}/></button></td></tr>))}{updates.length === 0 && <tr><td colSpan={4} className="p-8 text-center text-gray-400">No updates posted yet.</td></tr>}</tbody></table></div>
+                <div className="bg-white rounded-2xl shadow-sm border border-blue-100 overflow-hidden"><table className="w-full text-left text-sm"><thead className="bg-blue-50 text-blue-900 border-b border-blue-100"><tr><th className="p-4">Title</th><th className="p-4">Category</th><th className="p-4">Date</th><th className="p-4 text-right">Action</th></tr></thead><tbody className="divide-y divide-blue-50">{updates.map(update => (<tr key={update.id} className="hover:bg-blue-50/50"><td className="p-4 font-bold">{update.title}</td><td className="p-4"><span className="bg-blue-100 text-blue-800 px-2 py-1 rounded text-xs font-bold">{update.category}</span></td><td className="p-4 text-gray-500">{new Date(update.event_date).toDateString()}</td><td className="p-4 text-right"><CitadelHoldButton size="sm" icon={<Trash2 size={14} />} hint="Press and hold to remove this update" doneLabel="Removed" onHold={() => deleteUpdate(update.id)}>Hold</CitadelHoldButton></td></tr>))}{updates.length === 0 && <tr><td colSpan={4} className="p-8 text-center text-gray-400">No updates posted yet.</td></tr>}</tbody></table></div>
             </div>
           )}
 
@@ -930,7 +1065,7 @@ const PrincipalDashboard = () => {
                        <tr key={s.id} className="hover:bg-blue-50/50">
                          <td className="p-4 flex items-center gap-3"><div className="w-10 h-10 rounded-full bg-blue-100 overflow-hidden shrink-0 border border-gray-200 flex items-center justify-center">{s.passport_url ? <img src={s.passport_url} className="w-full h-full object-cover"/> : <span className="font-bold text-blue-700">{s.full_name[0]}</span>}</div><span className="font-bold text-gray-900">{s.full_name}</span></td>
                          <td className="p-4">{s.current_class}</td><td className="p-4 font-mono text-sm">{s.admission_number}</td><td className="p-4">{s.dob || 'N/A'}</td><td className="p-4">{s.parent_phone}</td>
-                         <td className="p-4"><button onClick={() => deleteStudent(s.id)} className="text-red-500 hover:bg-red-50 p-2 rounded-lg transition-colors"><Trash2 size={16}/></button></td>
+                         <td className="p-4"><CitadelHoldButton size="sm" icon={<Trash2 size={14} />} hint="Press and hold to delete this student" doneLabel="Deleted" onHold={() => deleteStudent(s.id)}>Hold</CitadelHoldButton></td>
                        </tr>
                      ))}
                      {filteredStudents.length === 0 && <tr><td colSpan={6} className="p-8 text-center text-gray-400">No students found.</td></tr>}
@@ -946,7 +1081,7 @@ const PrincipalDashboard = () => {
                <div className="flex flex-col lg:flex-row gap-4 bg-white p-4 rounded-2xl shadow-sm border border-blue-100 mb-6">
                  <div className="flex-1 relative"><Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" size={18} /><input type="text" placeholder="Search teacher by name or email..." value={teacherSearch} onChange={e => setTeacherSearch(e.target.value)} className="w-full pl-10 p-2 bg-gray-50 border rounded-xl outline-none focus:ring-2 focus:ring-blue-600" /></div>
                </div>
-               <div className="bg-white rounded-2xl shadow-sm border border-blue-100 overflow-x-auto"><table className="w-full text-left text-sm "><thead className="bg-[#1e3a8a] text-white"><tr><th className="p-4">Name</th><th className="p-4">Role</th><th className="p-4">Assigned Class</th><th className="p-4">Email</th><th className="p-4">Action</th></tr></thead><tbody className="divide-y divide-blue-50">{filteredTeachers.map(t => (<tr key={t.id} className="hover:bg-blue-50/50 transition-colors"><td className="p-4 flex items-center gap-3"><div className="w-10 h-10 rounded-full bg-blue-100 overflow-hidden shrink-0 border border-gray-200 flex items-center justify-center">{t.passport_url ? <img src={t.passport_url} className="w-full h-full object-cover"/> : <span className="font-bold text-blue-700">{t.full_name[0]}</span>}</div><span className="font-bold text-gray-900">{t.full_name}</span></td><td className="p-4"><span className="bg-gray-100 text-gray-700 px-2 py-1 rounded text-xs font-bold uppercase tracking-wider">{t.role}</span></td><td className="p-4"><span className="bg-blue-100 text-blue-800 px-3 py-1 rounded-full text-xs font-bold">{t.assigned_class ? `${t.assigned_class}` : `Subject Teacher`}</span></td><td className="p-4 text-gray-600">{t.email}</td><td className="p-4"><button onClick={() => deleteStaff(t.id)} className="text-red-500 hover:bg-red-50 p-2 rounded-lg transition-colors"><Trash2 size={16}/></button></td></tr>))}{filteredTeachers.length === 0 && <tr><td colSpan={5} className="p-8 text-center text-gray-400">No secondary teachers found.</td></tr>}</tbody></table></div>
+               <div className="bg-white rounded-2xl shadow-sm border border-blue-100 overflow-x-auto"><table className="w-full text-left text-sm "><thead className="bg-[#1e3a8a] text-white"><tr><th className="p-4">Name</th><th className="p-4">Role</th><th className="p-4">Assigned Class</th><th className="p-4">Email</th><th className="p-4">Action</th></tr></thead><tbody className="divide-y divide-blue-50">{filteredTeachers.map(t => (<tr key={t.id} className="hover:bg-blue-50/50 transition-colors"><td className="p-4 flex items-center gap-3"><div className="w-10 h-10 rounded-full bg-blue-100 overflow-hidden shrink-0 border border-gray-200 flex items-center justify-center">{t.passport_url ? <img src={t.passport_url} className="w-full h-full object-cover"/> : <span className="font-bold text-blue-700">{t.full_name[0]}</span>}</div><span className="font-bold text-gray-900">{t.full_name}</span></td><td className="p-4"><span className="bg-gray-100 text-gray-700 px-2 py-1 rounded text-xs font-bold uppercase tracking-wider">{t.role}</span></td><td className="p-4"><span className="bg-blue-100 text-blue-800 px-3 py-1 rounded-full text-xs font-bold">{t.assigned_class ? `${t.assigned_class}` : `Subject Teacher`}</span></td><td className="p-4 text-gray-600">{t.email}</td><td className="p-4"><CitadelHoldButton size="sm" icon={<Trash2 size={14} />} hint="Press and hold to delete this teacher" doneLabel="Deleted" onHold={() => deleteStaff(t.id)}>Hold</CitadelHoldButton></td></tr>))}{filteredTeachers.length === 0 && <tr><td colSpan={5} className="p-8 text-center text-gray-400">No secondary teachers found.</td></tr>}</tbody></table></div>
             </div>
           )}
 
@@ -975,16 +1110,16 @@ const PrincipalDashboard = () => {
                                <option>1st Term</option><option>2nd Term</option><option>3rd Term</option>
                             </select>
                         </div>
-                        <button onClick={updateGlobalSettings} disabled={loading} className="md:col-span-2 bg-blue-600 text-white px-6 py-3 rounded-xl font-bold hover:bg-blue-700 transition-all disabled:opacity-50">
-                           {loading ? 'Saving...' : 'Update Term & Session'}
-                        </button>
+                        <div className="md:col-span-2 flex flex-col sm:flex-row sm:items-center gap-3"><CitadelHoldButton variant="blue" size="md" className="w-full sm:w-auto" holdTime={1200} disabled={loading} hint="Press and hold to change the term & session" doneLabel="Updated" onHold={updateGlobalSettings}>Hold to update term & session</CitadelHoldButton><InlineStatus state={termStatus.status} theme="blue" labels={{ running: "Updating…", done: "Term & session updated", failed: "Update failed" }} /></div>
                      </div>
                    </div>
 
                    <div className="flex items-center gap-3 mb-6"><div className="w-10 h-10 rounded-full bg-blue-50 flex items-center justify-center text-blue-600"><Calendar size={20}/></div><div><h3 className="font-bold text-gray-800">Resumption Date</h3><p className="text-xs text-gray-500">Appears on Student Report Cards.</p></div></div>
-                   <div className="space-y-4"><div><label className="text-xs font-bold text-gray-500 uppercase mb-1 block">Current Setting</label><div className="text-lg font-bold text-blue-900">{resumptionDate || 'Not Set'}</div></div><div className="pt-4 border-t border-gray-100"><label className="text-xs font-bold text-gray-500 uppercase mb-2 block">Update Date</label><div className="flex gap-4"><input type="text" placeholder="e.g. January 12th, 2026" className="flex-1 p-3 border border-gray-300 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none" value={newResumptionDate} onChange={(e) => setNewResumptionDate(e.target.value)} /><button onClick={updateResumptionDate} disabled={loading} className="bg-blue-600 text-white px-6 py-3 rounded-xl font-bold hover:bg-blue-700 transition-all disabled:opacity-50">{loading ? 'Saving...' : 'Save'}</button></div></div></div>
+                   <div className="space-y-4"><div><label className="text-xs font-bold text-gray-500 uppercase mb-1 block">Current Setting</label><div className="text-lg font-bold text-blue-900">{resumptionDate || 'Not Set'}</div></div><div className="pt-4 border-t border-gray-100"><label className="text-xs font-bold text-gray-500 uppercase mb-2 block">Update Date</label><div className="flex gap-4"><input type="text" placeholder="e.g. January 12th, 2026" className="flex-1 p-3 border border-gray-300 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none" value={newResumptionDate} onChange={(e) => setNewResumptionDate(e.target.value)} /><button onClick={updateResumptionDate} disabled={loading} className="bg-blue-600 text-white px-6 py-3 rounded-xl font-bold hover:bg-blue-700 transition-all disabled:opacity-50">{loading ? 'Saving...' : 'Save'}</button><InlineStatus state={resumeStatus.status} theme="blue" labels={{ running: "Saving…", done: "Date saved", failed: "Not saved" }} /></div></div></div>
                 </div>
             </div>
+          )}
+          </>
           )}
 
         </div>

@@ -6,6 +6,8 @@ import { toast } from "sonner";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import SEO from "@/components/SEO";
 import CitadelLoader from "@/components/CitadelLoader";
+import CitadelHoldButton from "@/components/CitadelHoldButton";
+import CitadelStatus, { InlineStatus, useActionStatus } from "@/components/CitadelStatus";
 import logo from "/school-logo.png";
 
 type ResultBatch = { id: string; term: string; session: string; class_level: string; subject: string; teacher_name: string; student_count: number; results: any[]; };
@@ -45,7 +47,6 @@ const HeadTeacherDashboard = () => {
   const [newUpdate, setNewUpdate] = useState({ title: "", category: "Event", event_date: "" });
   const [selectedBatch, setSelectedBatch] = useState<ResultBatch | null>(null); 
   const [selectedApprovedBatch, setSelectedApprovedBatch] = useState<ResultBatch | null>(null); 
-  const [confirmAction, setConfirmAction] = useState<'approve' | 'reject' | null>(null); 
   const [loading, setLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [studentSearch, setStudentSearch] = useState("");
@@ -82,7 +83,10 @@ const HeadTeacherDashboard = () => {
   const [broadsheetArm, setBroadsheetArm] = useState("");
   const [broadsheetSubjects, setBroadsheetSubjects] = useState<string[]>([]);
   const [loadingBroadsheet, setLoadingBroadsheet] = useState(false);
-  const [formTeacherName, setFormTeacherName] = useState(""); 
+  const [formTeacherName, setFormTeacherName] = useState("");
+  const termStatus = useActionStatus();
+  const resumeStatus = useActionStatus();
+  const [promoProgress, setPromoProgress] = useState<{ label: string; state: 'pending' | 'running' | 'done' | 'failed' }[]>([]); 
 
   // INITIAL BOOT: each stage ticks off in the loader
   useEffect(() => {
@@ -112,6 +116,7 @@ const HeadTeacherDashboard = () => {
       setLoading(true); 
 
       try {
+          termStatus.start();
           const { data: existingSettings } = await supabase.from('school_settings').select('id').limit(1).maybeSingle();
 
           if (existingSettings?.id) {
@@ -125,10 +130,10 @@ const HeadTeacherDashboard = () => {
               if (error) throw error;
           }
 
-          toast.success("Global Term & Session Updated!"); 
+          toast.success("Global Term & Session Updated!"); termStatus.succeed(); 
           setGlobalSettings({ session: newGlobalSession, term: newGlobalTerm }); 
       } catch (err: any) {
-          toast.error("Failed to update settings: " + err.message);
+          toast.error("Failed to update settings: " + err.message); termStatus.fail();
       } finally {
           setLoading(false); 
       }
@@ -160,13 +165,14 @@ const HeadTeacherDashboard = () => {
     if (!newResumptionDate) return;
     setLoading(true);
     try {
+      resumeStatus.start();
       const r1 = await supabase.from('school_config').upsert({ section_type: 'Primary', next_term_begins: newResumptionDate }, { onConflict: 'section_type' });
       if (r1.error) throw r1.error;
       const r2 = await supabase.from('school_config').upsert({ section_type: 'Secondary', next_term_begins: newResumptionDate }, { onConflict: 'section_type' });
       if (r2.error) throw r2.error;
-      toast.success("Resumption Date Updated for ALL Students!");
+      toast.success("Resumption Date Updated for ALL Students!"); resumeStatus.succeed();
       setResumptionDate(newResumptionDate);
-    } catch (e: any) { console.error(e); toast.error(e.message); } finally { setLoading(false); }
+    } catch (e: any) { console.error(e); toast.error(e.message); resumeStatus.fail(); } finally { setLoading(false); }
   };
 
   const handleFileUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -369,6 +375,14 @@ const HeadTeacherDashboard = () => {
   const isGraduate = promoToBase === 'GRADUATE';
   const destArms = CLASS_ARMS[promoToBase] || [];
   const destHasArms = !isGraduate && destArms.length > 0;
+  // live preview of where each ticked student will land (shown before the hold-to-promote button)
+  const promoSummary: Record<string, number> = {};
+  if (promoToBase) {
+    promoSourceStudents.filter(s => selectedPromoIds.includes(s.id)).forEach(s => {
+      const dest = isGraduate ? 'Graduated' : destHasArms ? (promoArmMap[s.id] ? `${promoToBase} ${promoArmMap[s.id]}` : `${promoToBase} · no arm yet`) : promoToBase;
+      promoSummary[dest] = (promoSummary[dest] || 0) + 1;
+    });
+  }
 
   // everyone starts ticked ("will be promoted"); untick anyone repeating
   useEffect(() => {
@@ -394,21 +408,28 @@ const HeadTeacherDashboard = () => {
       const dest = isGraduate ? 'Graduated' : destHasArms ? `${promoToBase} ${promoArmMap[s.id]}` : promoToBase;
       (groups[dest] ||= []).push(s.id);
     });
-
-    const summary = Object.entries(groups).map(([c, ids]) => `${c}: ${ids.length}`).join('\n');
-    if (!confirm(`Promote ${chosen.length} student(s)?\n\n${summary}`)) return;
+    const entries = Object.entries(groups);
+    const mark = (i: number, state: 'pending' | 'running' | 'done' | 'failed') =>
+      setPromoProgress(p => p.map((x, j) => (j === i ? { ...x, state } : x)));
 
     setLoading(true);
+    setPromoProgress(entries.map(([c, ids]) => ({ label: `${c} · ${ids.length} student${ids.length > 1 ? 's' : ''}`, state: 'pending' as const })));
+    let step = 0;
     try {
-      for (const [dest, ids] of Object.entries(groups)) {
+      for (; step < entries.length; step++) {
+        const [dest, ids] = entries[step];
+        mark(step, 'running');
         const { error } = await supabase.from('students').update({ current_class: dest }).in('id', ids);
         if (error) throw error;
+        mark(step, 'done');
       }
       toast.success(`${chosen.length} student(s) ${isGraduate ? 'graduated' : 'promoted'} successfully!`);
       setPromoFromBase(""); setPromoFromArm(""); setPromoToBase("");
       fetchStudents(); fetchStats();
+      setTimeout(() => setPromoProgress([]), 4000);
     } catch (error: any) {
       console.error(error);
+      mark(step, 'failed');
       toast.error(error.message);
     } finally { setLoading(false); }
   };
@@ -425,24 +446,22 @@ const HeadTeacherDashboard = () => {
     b.teacher_name.toLowerCase().includes(approvedSearch.toLowerCase())
   );
 
-  const initiateBatchAction = (action: 'approve' | 'reject') => setConfirmAction(action);
   
-  const executeBatchAction = async () => {
-    if (!selectedBatch || !confirmAction) return; 
+  const executeBatchAction = async (action: 'approve' | 'reject') => {
+    if (!selectedBatch) return; 
     setLoading(true);
     try {
-      const status = confirmAction === 'approve' ? 'approved' : 'rejected';
+      const status = action === 'approve' ? 'approved' : 'rejected';
       const ids = selectedBatch.results.map(r => r.id);
       const { error } = await supabase.from('results').update({ status: status }).in('id', ids);
       if (error) throw error;
 
       toast.success(`Batch ${status.toUpperCase()} successfully!`); 
-      setConfirmAction(null); setSelectedBatch(null); fetchStats(); fetchPendingResults(); fetchApprovedResults();
+      setSelectedBatch(null); fetchStats(); fetchPendingResults(); fetchApprovedResults();
     } catch (e: any) { console.error(e); toast.error("Error updating results: " + e.message); } finally { setLoading(false); }
   };
 
   const deleteSingleResult = async (id: string) => {
-    if (!confirm("Are you sure you want to delete this specific student's result?")) return;
     setLoading(true);
     try {
       const { error } = await supabase.from('results').delete().eq('id', id);
@@ -456,7 +475,6 @@ const HeadTeacherDashboard = () => {
   };
 
   const deleteBatchResults = async (batch: ResultBatch) => {
-    if (!confirm(`Are you sure you want to completely delete ALL results for ${batch.class_level} ${batch.subject}? This action cannot be undone.`)) return;
     setLoading(true);
     try {
       const ids = batch.results.map(r => r.id);
@@ -468,18 +486,25 @@ const HeadTeacherDashboard = () => {
   };
 
   const deleteStudent = async (id: string) => {
-    if (!confirm("Delete this student?")) return;
     const { error } = await supabase.from('students').delete().eq('id', id);
     if (error) { console.error(error); return toast.error(error.message); }
     toast.success("Deleted"); fetchStudents(); fetchStats();
   };
 
   const deleteStaff = async (id: string) => {
-    if (!confirm("Delete this teacher?")) return;
     const { error } = await supabase.from('staff').delete().eq('id', id);
     if (error) { console.error(error); return toast.error(error.message); }
     toast.success("Deleted"); fetchTeachers(); fetchStats();
   };
+
+  const setupChecklist = [
+    { label: 'Set the next-term resumption date', done: !!resumptionDate, tab: 'settings' },
+    { label: 'Register Primary teachers', done: stats.teachers > 0, tab: 'reg-staff' },
+    { label: 'Register Primary students', done: stats.students > 0, tab: 'reg-student' },
+    { label: stats.pendingResults > 0 ? `Review pending results (${pendingBatches.length} batches)` : 'Review pending results', done: stats.pendingResults === 0, tab: 'approvals' },
+    { label: 'Post a school news update', done: updates.length > 0, tab: 'updates' },
+  ];
+  const setupDone = setupChecklist.filter(i => i.done).length;
 
   const SidebarContent = () => (
     <div className="h-full flex flex-col text-white">
@@ -519,19 +544,15 @@ const HeadTeacherDashboard = () => {
     <div className="min-h-screen bg-slate-50 flex font-sans">
       <SEO title="Head Teacher | Citadel" description="Academic Admin" noindex={true} />
       
-      {/* CONFIRM PENDING ACTION MODAL */}
-      {confirmAction && selectedBatch && (
-        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in"><div className="bg-white rounded-2xl shadow-2xl max-w-sm w-full p-6 animate-in zoom-in-95"><div className={`w-12 h-12 rounded-full flex items-center justify-center mx-auto mb-4 ${confirmAction === 'approve' ? 'bg-emerald-100 text-emerald-600' : 'bg-red-100 text-red-600'}`}>{confirmAction === 'approve' ? <CheckCircle size={28} /> : <AlertTriangle size={28} />}</div><h3 className="text-xl font-bold text-center text-gray-900 mb-2">{confirmAction === 'approve' ? 'Approve Results?' : 'Reject Results?'}</h3><p className="text-center text-gray-500 text-sm mb-6">Are you sure you want to <strong>{confirmAction.toUpperCase()}</strong> the {selectedBatch.subject} results?</p><div className="grid grid-cols-2 gap-3"><button onClick={() => setConfirmAction(null)} className="py-3 px-4 rounded-xl border border-gray-200 font-bold text-gray-600 hover:bg-gray-50">Cancel</button><button onClick={executeBatchAction} disabled={loading} className={`py-3 px-4 rounded-xl font-bold text-white shadow-lg flex items-center justify-center gap-2 ${confirmAction === 'approve' ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-red-600 hover:bg-red-700'}`}>{loading ? 'Processing...' : `Yes, ${confirmAction === 'approve' ? 'Approve' : 'Reject'}`}</button></div></div></div>
-      )}
 
       {/* PENDING BATCH DETAIL MODAL */}
       {selectedBatch && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-in fade-in"><div className="bg-white rounded-2xl shadow-2xl w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden animate-in zoom-in-95"><div className="bg-emerald-800 p-6 text-white flex justify-between items-center shrink-0"><div><h2 className="text-xl font-bold flex items-center gap-2">{selectedBatch.class_level} - {selectedBatch.subject}</h2><p className="text-emerald-200 text-sm">{selectedBatch.student_count} Students Submitted</p></div><button onClick={() => setSelectedBatch(null)} className="text-emerald-200 hover:text-white"><XCircle size={28}/></button></div><div className="flex-1 overflow-y-auto p-6 bg-gray-50"><div className="bg-white border rounded-xl shadow-sm overflow-x-auto"><table className="w-full text-left text-sm whitespace-nowrap"><thead className="bg-gray-100 text-gray-700 font-bold border-b"><tr><th className="p-4">Student Name</th><th className="p-4 text-center">CQ</th><th className="p-4 text-center">HQ</th><th className="p-4 text-center">1st CA</th><th className="p-4 text-center">2nd CA</th><th className="p-4 text-center">Exam</th><th className="p-4 text-center">Total</th><th className="p-4 text-center">Grade</th></tr></thead><tbody className="divide-y">{selectedBatch.results.map((res: any) => { const currentTotal = (Number(res.class_quiz) || 0) + (Number(res.home_quiz) || 0) + (Number(res.ca1_score) || 0) + (Number(res.ca2_score) || 0) + (Number(res.exam_score) || 0); const { grade } = calculateGradeAndRemarks(currentTotal, selectedBatch.class_level); return (<tr key={res.id} className="hover:bg-emerald-50/50"><td className="p-4 font-medium text-gray-900 sticky left-0 bg-white group-hover:bg-emerald-50/50">{res.student_name}</td><td className="p-4 text-center text-gray-600">{res.class_quiz || '-'}</td><td className="p-4 text-center text-gray-600">{res.home_quiz || '-'}</td><td className="p-4 text-center text-gray-600">{res.ca1_score || '-'}</td><td className="p-4 text-center text-gray-600">{res.ca2_score || '-'}</td><td className="p-4 text-center text-gray-600">{res.exam_score}</td><td className="p-4 text-center font-bold text-emerald-900">{currentTotal}</td><td className={`p-4 text-center font-bold ${currentTotal >= 50 ? 'text-green-600' : 'text-red-500'}`}>{grade}</td></tr>); })}</tbody></table></div><div className="mt-8 flex justify-end"><div className="text-right border-t-2 border-gray-300 pt-2 px-4"><p className="text-xs text-gray-500 uppercase font-bold tracking-widest">Uploaded By</p><p className="text-lg font-serif font-bold text-emerald-800">{selectedBatch.teacher_name}</p><p className="text-xs text-gray-400 italic">Subject Teacher</p></div></div></div><div className="p-6 bg-white border-t flex justify-end gap-4 shrink-0"><button onClick={() => initiateBatchAction('reject')} disabled={loading} className="px-6 py-3 bg-red-100 text-red-700 font-bold rounded-xl hover:bg-red-200 transition-colors">Reject Batch</button><button onClick={() => initiateBatchAction('approve')} disabled={loading} className="px-6 py-3 bg-emerald-700 text-white font-bold rounded-xl hover:bg-emerald-800 shadow-lg transition-all flex items-center gap-2"><CheckCircle size={18}/> Approve Batch</button></div></div></div>
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-in fade-in"><div className="bg-white rounded-2xl shadow-2xl w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden animate-in zoom-in-95"><div className="bg-emerald-800 p-6 text-white flex justify-between items-center shrink-0"><div><h2 className="text-xl font-bold flex items-center gap-2">{selectedBatch.class_level} - {selectedBatch.subject}</h2><p className="text-emerald-200 text-sm">{selectedBatch.student_count} Students Submitted</p></div><button onClick={() => setSelectedBatch(null)} className="text-emerald-200 hover:text-white"><XCircle size={28}/></button></div><div className="flex-1 overflow-y-auto p-6 bg-gray-50"><div className="bg-white border rounded-xl shadow-sm overflow-x-auto"><table className="w-full text-left text-sm whitespace-nowrap"><thead className="bg-gray-100 text-gray-700 font-bold border-b"><tr><th className="p-4">Student Name</th><th className="p-4 text-center">CQ</th><th className="p-4 text-center">HQ</th><th className="p-4 text-center">1st CA</th><th className="p-4 text-center">2nd CA</th><th className="p-4 text-center">Exam</th><th className="p-4 text-center">Total</th><th className="p-4 text-center">Grade</th></tr></thead><tbody className="divide-y">{selectedBatch.results.map((res: any) => { const currentTotal = (Number(res.class_quiz) || 0) + (Number(res.home_quiz) || 0) + (Number(res.ca1_score) || 0) + (Number(res.ca2_score) || 0) + (Number(res.exam_score) || 0); const { grade } = calculateGradeAndRemarks(currentTotal, selectedBatch.class_level); return (<tr key={res.id} className="hover:bg-emerald-50/50"><td className="p-4 font-medium text-gray-900 sticky left-0 bg-white group-hover:bg-emerald-50/50">{res.student_name}</td><td className="p-4 text-center text-gray-600">{res.class_quiz || '-'}</td><td className="p-4 text-center text-gray-600">{res.home_quiz || '-'}</td><td className="p-4 text-center text-gray-600">{res.ca1_score || '-'}</td><td className="p-4 text-center text-gray-600">{res.ca2_score || '-'}</td><td className="p-4 text-center text-gray-600">{res.exam_score}</td><td className="p-4 text-center font-bold text-emerald-900">{currentTotal}</td><td className={`p-4 text-center font-bold ${currentTotal >= 50 ? 'text-green-600' : 'text-red-500'}`}>{grade}</td></tr>); })}</tbody></table></div><div className="mt-8 flex justify-end"><div className="text-right border-t-2 border-gray-300 pt-2 px-4"><p className="text-xs text-gray-500 uppercase font-bold tracking-widest">Uploaded By</p><p className="text-lg font-serif font-bold text-emerald-800">{selectedBatch.teacher_name}</p><p className="text-xs text-gray-400 italic">Subject Teacher</p></div></div></div><div className="p-6 bg-white border-t flex justify-end gap-4 shrink-0"><CitadelHoldButton variant="danger" size="md" disabled={loading} icon={<XCircle size={16} />} hint="Press and hold to reject this batch" doneLabel="Rejected" onHold={() => executeBatchAction('reject')}>Hold to reject</CitadelHoldButton><CitadelHoldButton variant="emerald" size="md" disabled={loading} icon={<CheckCircle size={16} />} hint="Press and hold to approve this batch" doneLabel="Approved" onHold={() => executeBatchAction('approve')}>Hold to approve</CitadelHoldButton></div></div></div>
       )}
 
       {/* APPROVED BATCH DETAIL MODAL */}
       {selectedApprovedBatch && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-in fade-in"><div className="bg-white rounded-2xl shadow-2xl w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden animate-in zoom-in-95"><div className="bg-emerald-600 p-6 text-white flex justify-between items-center shrink-0"><div><h2 className="text-xl font-bold flex items-center gap-2">{selectedApprovedBatch.class_level} - {selectedApprovedBatch.subject} <span className="bg-white text-emerald-700 text-xs px-2 py-0.5 rounded-full font-black">APPROVED</span></h2><p className="text-emerald-100 text-sm">{selectedApprovedBatch.student_count} Results Managed</p></div><button onClick={() => setSelectedApprovedBatch(null)} className="text-emerald-100 hover:text-white"><XCircle size={28}/></button></div><div className="flex-1 overflow-y-auto p-6 bg-gray-50"><div className="bg-white border rounded-xl shadow-sm overflow-x-auto"><table className="w-full text-left text-sm whitespace-nowrap"><thead className="bg-gray-100 text-gray-700 font-bold border-b"><tr><th className="p-4">Student Name</th><th className="p-4 text-center">CQ</th><th className="p-4 text-center">HQ</th><th className="p-4 text-center">1st CA</th><th className="p-4 text-center">2nd CA</th><th className="p-4 text-center">Exam</th><th className="p-4 text-center">Total</th><th className="p-4 text-center">Grade</th><th className="p-4 text-center">Action</th></tr></thead><tbody className="divide-y">{selectedApprovedBatch.results.map((res: any) => { const currentTotal = (Number(res.class_quiz) || 0) + (Number(res.home_quiz) || 0) + (Number(res.ca1_score) || 0) + (Number(res.ca2_score) || 0) + (Number(res.exam_score) || 0); const { grade } = calculateGradeAndRemarks(currentTotal, selectedApprovedBatch.class_level); return (<tr key={res.id} className="hover:bg-gray-50"><td className="p-4 font-medium text-gray-900 sticky left-0 bg-white">{res.student_name}</td><td className="p-4 text-center text-gray-600">{res.class_quiz || '-'}</td><td className="p-4 text-center text-gray-600">{res.home_quiz || '-'}</td><td className="p-4 text-center text-gray-600">{res.ca1_score || '-'}</td><td className="p-4 text-center text-gray-600">{res.ca2_score || '-'}</td><td className="p-4 text-center text-gray-600">{res.exam_score}</td><td className="p-4 text-center font-bold text-emerald-700">{currentTotal}</td><td className={`p-4 text-center font-bold ${currentTotal >= 50 ? 'text-green-600' : 'text-red-500'}`}>{grade}</td><td className="p-4 text-center"><button onClick={() => deleteSingleResult(res.id)} className="text-red-400 hover:text-red-600 hover:bg-red-50 p-2 rounded"><Trash2 size={16} /></button></td></tr>); })}</tbody></table></div></div><div className="p-6 bg-red-50 border-t border-red-100 flex justify-between items-center shrink-0"><p className="text-xs text-red-400 max-w-sm">Warning: Deleting the batch removes all results permanently.</p><button onClick={() => deleteBatchResults(selectedApprovedBatch)} disabled={loading} className="px-6 py-3 bg-red-600 text-white font-bold rounded-xl hover:bg-red-700 shadow flex items-center gap-2"><Trash2 size={18}/> Delete Entire Batch</button></div></div></div>
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-in fade-in"><div className="bg-white rounded-2xl shadow-2xl w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden animate-in zoom-in-95"><div className="bg-emerald-600 p-6 text-white flex justify-between items-center shrink-0"><div><h2 className="text-xl font-bold flex items-center gap-2">{selectedApprovedBatch.class_level} - {selectedApprovedBatch.subject} <span className="bg-white text-emerald-700 text-xs px-2 py-0.5 rounded-full font-black">APPROVED</span></h2><p className="text-emerald-100 text-sm">{selectedApprovedBatch.student_count} Results Managed</p></div><button onClick={() => setSelectedApprovedBatch(null)} className="text-emerald-100 hover:text-white"><XCircle size={28}/></button></div><div className="flex-1 overflow-y-auto p-6 bg-gray-50"><div className="bg-white border rounded-xl shadow-sm overflow-x-auto"><table className="w-full text-left text-sm whitespace-nowrap"><thead className="bg-gray-100 text-gray-700 font-bold border-b"><tr><th className="p-4">Student Name</th><th className="p-4 text-center">CQ</th><th className="p-4 text-center">HQ</th><th className="p-4 text-center">1st CA</th><th className="p-4 text-center">2nd CA</th><th className="p-4 text-center">Exam</th><th className="p-4 text-center">Total</th><th className="p-4 text-center">Grade</th><th className="p-4 text-center">Action</th></tr></thead><tbody className="divide-y">{selectedApprovedBatch.results.map((res: any) => { const currentTotal = (Number(res.class_quiz) || 0) + (Number(res.home_quiz) || 0) + (Number(res.ca1_score) || 0) + (Number(res.ca2_score) || 0) + (Number(res.exam_score) || 0); const { grade } = calculateGradeAndRemarks(currentTotal, selectedApprovedBatch.class_level); return (<tr key={res.id} className="hover:bg-gray-50"><td className="p-4 font-medium text-gray-900 sticky left-0 bg-white">{res.student_name}</td><td className="p-4 text-center text-gray-600">{res.class_quiz || '-'}</td><td className="p-4 text-center text-gray-600">{res.home_quiz || '-'}</td><td className="p-4 text-center text-gray-600">{res.ca1_score || '-'}</td><td className="p-4 text-center text-gray-600">{res.ca2_score || '-'}</td><td className="p-4 text-center text-gray-600">{res.exam_score}</td><td className="p-4 text-center font-bold text-emerald-700">{currentTotal}</td><td className={`p-4 text-center font-bold ${currentTotal >= 50 ? 'text-green-600' : 'text-red-500'}`}>{grade}</td><td className="p-4 text-center"><CitadelHoldButton size="sm" icon={<Trash2 size={14} />} disabled={loading} hint="Press and hold to delete this result" doneLabel="Deleted" onHold={() => deleteSingleResult(res.id)}>Hold</CitadelHoldButton></td></tr>); })}</tbody></table></div></div><div className="p-6 bg-red-50 border-t border-red-100 flex justify-between items-center shrink-0"><p className="text-xs text-red-400 max-w-sm">Warning: Deleting the batch removes all results permanently.</p><CitadelHoldButton size="lg" holdTime={2000} icon={<Trash2 size={18} />} disabled={loading} hint="Press and hold to delete the entire batch" doneLabel="Batch deleted" onHold={() => deleteBatchResults(selectedApprovedBatch)}>Hold to delete entire batch</CitadelHoldButton></div></div></div>
       )}
 
       <aside className="hidden lg:block w-72 bg-[#0f172a] shadow-xl sticky top-0 h-screen z-30"><SidebarContent /></aside>
@@ -545,7 +566,18 @@ const HeadTeacherDashboard = () => {
             <CitadelLoader block theme="emerald" label="Getting your dashboard ready…" steps={loadSteps} />
           ) : (
           <>
-          {activeTab === 'overview' && ( <div className="animate-in fade-in space-y-6"> <div className="flex justify-between items-center"><h1 className="text-2xl font-bold text-gray-800">Dashboard Overview</h1><button onClick={() => {fetchPendingResults(); fetchApprovedResults(); toast.info("Data refreshed");}} className="bg-emerald-100 text-emerald-700 p-2 rounded hover:bg-emerald-200 transition-colors flex items-center gap-2 text-sm font-bold"><RefreshCw size={16} /> Refresh</button></div> <div className="grid grid-cols-1 md:grid-cols-3 gap-6"><div className="bg-white p-6 rounded-2xl shadow-sm border border-emerald-100"><h3 className="text-gray-500 font-bold text-sm uppercase">Students (Primary/KG)</h3><p className="text-4xl font-bold text-emerald-900 mt-2">{stats.students}</p></div><div className="bg-white p-6 rounded-2xl shadow-sm border border-emerald-100"><h3 className="text-gray-500 font-bold text-sm uppercase">Teachers (Primary)</h3><p className="text-4xl font-bold text-emerald-900 mt-2">{stats.teachers}</p></div><div className="bg-white p-6 rounded-2xl shadow-sm border border-emerald-100"><h3 className="text-gray-500 font-bold text-sm uppercase">Pending Approvals</h3><p className="text-4xl font-bold text-orange-500 mt-2">{stats.pendingResults}</p></div></div> </div> )}
+          {activeTab === 'overview' && ( <div className="animate-in fade-in space-y-6"> <div className="flex justify-between items-center"><h1 className="text-2xl font-bold text-gray-800">Dashboard Overview</h1><button onClick={() => {fetchPendingResults(); fetchApprovedResults(); toast.info("Data refreshed");}} className="bg-emerald-100 text-emerald-700 p-2 rounded hover:bg-emerald-200 transition-colors flex items-center gap-2 text-sm font-bold"><RefreshCw size={16} /> Refresh</button></div> <div className="grid grid-cols-1 md:grid-cols-3 gap-6"><div className="bg-white p-6 rounded-2xl shadow-sm border border-emerald-100"><h3 className="text-gray-500 font-bold text-sm uppercase">Students (Primary/KG)</h3><p className="text-4xl font-bold text-emerald-900 mt-2">{stats.students}</p></div><div className="bg-white p-6 rounded-2xl shadow-sm border border-emerald-100"><h3 className="text-gray-500 font-bold text-sm uppercase">Teachers (Primary)</h3><p className="text-4xl font-bold text-emerald-900 mt-2">{stats.teachers}</p></div><div className="bg-white p-6 rounded-2xl shadow-sm border border-emerald-100"><h3 className="text-gray-500 font-bold text-sm uppercase">Pending Approvals</h3><p className="text-4xl font-bold text-orange-500 mt-2">{stats.pendingResults}</p></div></div>
+              <div className="bg-white p-6 rounded-2xl shadow-sm border border-emerald-100">
+                <div className="flex items-center justify-between mb-4"><h3 className="font-bold text-gray-800">Term Checklist</h3><span className="text-xs font-bold text-gray-400">{setupDone} of {setupChecklist.length} done</span></div>
+                <div className="space-y-1">
+                  {setupChecklist.map(item => (
+                    <button key={item.label} onClick={() => setActiveTab(item.tab)} className="w-full text-left flex items-center justify-between hover:bg-emerald-50/50 rounded-lg px-2 py-2 transition-colors">
+                      <CitadelStatus theme="emerald" size={20} fontSize={14} status={item.done ? 'done' : 'pending'} label={item.label} strike />
+                      {!item.done && <span className="text-xs font-bold text-emerald-700">Open →</span>}
+                    </button>
+                  ))}
+                </div>
+              </div> </div> )}
           
           {activeTab === 'approvals' && ( 
              <div className="space-y-6 animate-in fade-in"> 
@@ -567,7 +599,7 @@ const HeadTeacherDashboard = () => {
                      <div key={batch.id} onClick={() => setSelectedBatch(batch)} className="bg-white border border-gray-200 p-6 rounded-2xl shadow-sm hover:shadow-md hover:border-emerald-300 transition-all cursor-pointer group"> 
                        <div className="flex justify-between items-start mb-4"> 
                          <div className="w-12 h-12 rounded-xl bg-emerald-50 flex items-center justify-center text-emerald-600 group-hover:bg-emerald-600 group-hover:text-white transition-colors"><FileCheck size={24} /></div> 
-                         <span className="text-xs font-bold bg-orange-100 text-orange-700 px-2 py-1 rounded">Pending</span> 
+                         <CitadelStatus theme="emerald" color="#c2410c" status="pending" size={16} fontSize={12} label="Pending" /> 
                        </div> 
                        <h3 className="text-lg font-bold text-gray-800">{batch.subject}</h3> 
                        <p className="text-sm font-medium text-gray-500 mb-1">{batch.class_level}</p> 
@@ -611,7 +643,7 @@ const HeadTeacherDashboard = () => {
                      <div key={batch.id} onClick={() => setSelectedApprovedBatch(batch)} className="bg-white border border-gray-200 p-6 rounded-2xl shadow-sm hover:shadow-md hover:border-emerald-300 transition-all cursor-pointer group"> 
                        <div className="flex justify-between items-start mb-4"> 
                          <div className="w-12 h-12 rounded-xl bg-emerald-50 flex items-center justify-center text-emerald-600 group-hover:bg-emerald-600 group-hover:text-white transition-colors"><FileCheck size={24} /></div> 
-                         <span className="text-xs font-bold bg-emerald-100 text-emerald-700 px-2 py-1 rounded">Approved</span> 
+                         <CitadelStatus theme="emerald" status="done" size={16} fontSize={12} label="Approved" /> 
                        </div> 
                        <h3 className="text-lg font-bold text-gray-800">{batch.subject}</h3> 
                        <p className="text-sm font-medium text-gray-500 mb-1">{batch.class_level}</p> 
@@ -765,15 +797,33 @@ const HeadTeacherDashboard = () => {
                 <div className="bg-white p-12 text-center rounded-2xl border border-dashed border-gray-300 text-gray-400">No students found in this class.</div>
               )}
 
-              {loading && <CitadelLoader theme="emerald" label="Updating student classes…" />}
+              {Object.keys(promoSummary).length > 0 && (
+                <div className="bg-white p-4 rounded-2xl border border-emerald-100 shadow-sm">
+                  <p className="text-xs font-bold text-gray-500 uppercase mb-2">Review before you confirm</p>
+                  <div className="flex flex-wrap gap-2">
+                    {Object.entries(promoSummary).map(([c, n]) => (
+                      <span key={c} className="text-sm font-bold bg-emerald-50 text-emerald-800 border border-emerald-100 px-3 py-1 rounded-full">{c} · {n}</span>
+                    ))}
+                  </div>
+                </div>
+              )}
 
-              <button
-                onClick={handlePromotion}
+              {promoProgress.length > 0 && (
+                <div className="bg-white p-4 rounded-2xl border border-emerald-100 shadow-sm space-y-3">
+                  {promoProgress.map(p => (<div key={p.label}><CitadelStatus theme="emerald" status={p.state} label={p.label} /></div>))}
+                </div>
+              )}
+
+              <CitadelHoldButton
+                variant="emerald" size="lg" className="w-full" holdTime={2000}
+                icon={<TrendingUp size={18} />}
                 disabled={loading || !promoFromBase || !promoToBase || selectedPromoIds.length === 0}
-                className="w-full py-4 bg-emerald-600 text-white font-bold rounded-xl shadow-lg hover:bg-emerald-700 transition-all disabled:opacity-50"
+                hint="Press and hold to confirm the promotion"
+                doneLabel={isGraduate ? 'Graduated' : 'Promoted'}
+                onHold={handlePromotion}
               >
-                {loading ? 'Processing...' : isGraduate ? `Graduate (${selectedPromoIds.length})` : `Promote (${selectedPromoIds.length})`}
-              </button>
+                {isGraduate ? `Hold to graduate (${selectedPromoIds.length})` : `Hold to promote (${selectedPromoIds.length})`}
+              </CitadelHoldButton>
             </div>
           )}
 
@@ -781,13 +831,13 @@ const HeadTeacherDashboard = () => {
           
           {activeTab === 'reg-student' && ( <div className="bg-white p-6 md:p-8 rounded-3xl shadow-sm border border-emerald-100 max-w-2xl animate-in fade-in"> <h2 className="text-2xl font-bold text-gray-800 mb-6">Register Primary Student</h2> <form onSubmit={handleRegisterStudent} className="space-y-6"> <div className="grid grid-cols-1 md:grid-cols-2 gap-6"> <div className="space-y-2 md:col-span-2"><label className="text-sm font-bold text-gray-700">Full Name</label><input required type="text" value={studentForm.name} onChange={e => setStudentForm({...studentForm, name: e.target.value})} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none" /></div> <div className="space-y-2"><label className="text-sm font-bold text-gray-700">Gender</label><select required value={studentForm.gender} onChange={e => setStudentForm({...studentForm, gender: e.target.value})} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none"><option value="">Select</option><option>Male</option><option>Female</option></select></div> <div className="space-y-2"><label className="text-sm font-bold text-gray-700">DOB</label><input required type="date" value={studentForm.dob} onChange={e => setStudentForm({...studentForm, dob: e.target.value})} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none" /></div> <div className="space-y-2"><label className="text-sm font-bold text-gray-700">Class</label><select required value={studentBaseClass} onChange={e => { setStudentBaseClass(e.target.value); setStudentArm(""); }} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none"><option value="">Select</option>{Object.keys(CLASS_ARMS).map(c=><option key={c}>{c}</option>)}</select></div> {CLASS_ARMS[studentBaseClass]?.length > 0 ? ( <div className="space-y-2"><label className="text-sm font-bold text-gray-700">Arm</label><select required value={studentArm} onChange={e => setStudentArm(e.target.value)} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none"><option value="">Select Arm</option>{CLASS_ARMS[studentBaseClass].map(a=><option key={a}>{a}</option>)}</select></div> ) : <div></div>} <div className="space-y-2 md:col-span-2"><label className="text-sm font-bold text-gray-700">Admission Number</label><div className="flex gap-2"><input required type="text" value={studentForm.admission_no} onChange={e => setStudentForm({...studentForm, admission_no: e.target.value})} className="w-full p-3 bg-gray-50 border rounded-xl focus:ring-2 focus:ring-emerald-600 outline-none" placeholder="e.g. CIS/24/1707" /><button type="button" onClick={generateAdmissionNo} className="p-3 bg-emerald-100 text-emerald-700 font-bold rounded-xl whitespace-nowrap hover:bg-emerald-200 transition-colors">Auto Gen</button></div></div> <div className="space-y-2"><label className="text-sm font-bold text-gray-700">Parent Phone 1</label><input required type="tel" value={studentForm.parent_phone} onChange={e => setStudentForm({...studentForm, parent_phone: e.target.value})} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none" /></div> <div className="space-y-2"><label className="text-sm font-bold text-gray-700">Parent Phone 2</label><input type="tel" value={studentForm.parent_phone_2} onChange={e => setStudentForm({...studentForm, parent_phone_2: e.target.value})} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none" /></div> </div> <button disabled={loading} type="submit" className="w-full py-4 bg-emerald-800 text-white font-bold rounded-xl shadow-lg hover:bg-emerald-900">{loading ? 'Registering...' : 'Register Student'}</button> </form> </div> )}
           
-          {activeTab === 'updates' && ( <div className="space-y-6 animate-in fade-in"> <h1 className="text-2xl font-bold text-gray-800">Manage News & Updates</h1> <div className="bg-white p-6 rounded-2xl shadow-sm border border-emerald-100 flex flex-col md:flex-row gap-4 items-end"><div className="w-full"><label className="text-xs font-bold text-gray-400 uppercase">Title</label><input type="text" className="w-full p-3 bg-gray-50 border rounded-xl" placeholder="e.g. Inter-House Sports" value={newUpdate.title} onChange={e => setNewUpdate({...newUpdate, title: e.target.value})} /></div><div className="w-full md:w-48"><label className="text-xs font-bold text-gray-400 uppercase">Category</label><select className="w-full p-3 bg-gray-50 border rounded-xl" value={newUpdate.category} onChange={e => setNewUpdate({...newUpdate, category: e.target.value})}><option>Event</option><option>Holiday</option><option>Admission</option><option>News</option></select></div><div className="w-full md:w-48"><label className="text-xs font-bold text-gray-400 uppercase">Date</label><input type="date" className="w-full p-3 bg-gray-50 border rounded-xl" value={newUpdate.event_date} onChange={e => setNewUpdate({...newUpdate, event_date: e.target.value})} /></div><button onClick={postUpdate} disabled={loading} className="px-6 py-3 bg-emerald-600 text-white font-bold rounded-xl hover:bg-emerald-700 flex items-center gap-2">{loading ? 'Posting...' : <><Plus size={18}/> Post</>}</button></div> <div className="bg-white rounded-2xl shadow-sm border border-emerald-100 overflow-hidden"><table className="w-full text-left text-sm"><thead className="bg-emerald-50 text-emerald-900 border-b border-emerald-100"><tr><th className="p-4">Title</th><th className="p-4">Category</th><th className="p-4">Date</th><th className="p-4 text-right">Action</th></tr></thead><tbody className="divide-y divide-emerald-50">{updates.map(update => (<tr key={update.id} className="hover:bg-emerald-50/50"><td className="p-4 font-bold">{update.title}</td><td className="p-4"><span className="bg-emerald-100 text-emerald-800 px-2 py-1 rounded text-xs font-bold">{update.category}</span></td><td className="p-4 text-gray-500">{new Date(update.event_date).toDateString()}</td><td className="p-4 text-right"><button onClick={() => deleteUpdate(update.id)} className="text-red-500 hover:bg-red-50 p-2 rounded-lg transition-colors"><Trash2 size={18}/></button></td></tr>))}{updates.length === 0 && <tr><td colSpan={4} className="p-8 text-center text-gray-400">No updates posted yet.</td></tr>}</tbody></table></div> </div> )}
+          {activeTab === 'updates' && ( <div className="space-y-6 animate-in fade-in"> <h1 className="text-2xl font-bold text-gray-800">Manage News & Updates</h1> <div className="bg-white p-6 rounded-2xl shadow-sm border border-emerald-100 flex flex-col md:flex-row gap-4 items-end"><div className="w-full"><label className="text-xs font-bold text-gray-400 uppercase">Title</label><input type="text" className="w-full p-3 bg-gray-50 border rounded-xl" placeholder="e.g. Inter-House Sports" value={newUpdate.title} onChange={e => setNewUpdate({...newUpdate, title: e.target.value})} /></div><div className="w-full md:w-48"><label className="text-xs font-bold text-gray-400 uppercase">Category</label><select className="w-full p-3 bg-gray-50 border rounded-xl" value={newUpdate.category} onChange={e => setNewUpdate({...newUpdate, category: e.target.value})}><option>Event</option><option>Holiday</option><option>Admission</option><option>News</option></select></div><div className="w-full md:w-48"><label className="text-xs font-bold text-gray-400 uppercase">Date</label><input type="date" className="w-full p-3 bg-gray-50 border rounded-xl" value={newUpdate.event_date} onChange={e => setNewUpdate({...newUpdate, event_date: e.target.value})} /></div><button onClick={postUpdate} disabled={loading} className="px-6 py-3 bg-emerald-600 text-white font-bold rounded-xl hover:bg-emerald-700 flex items-center gap-2">{loading ? 'Posting...' : <><Plus size={18}/> Post</>}</button></div> <div className="bg-white rounded-2xl shadow-sm border border-emerald-100 overflow-hidden"><table className="w-full text-left text-sm"><thead className="bg-emerald-50 text-emerald-900 border-b border-emerald-100"><tr><th className="p-4">Title</th><th className="p-4">Category</th><th className="p-4">Date</th><th className="p-4 text-right">Action</th></tr></thead><tbody className="divide-y divide-emerald-50">{updates.map(update => (<tr key={update.id} className="hover:bg-emerald-50/50"><td className="p-4 font-bold">{update.title}</td><td className="p-4"><span className="bg-emerald-100 text-emerald-800 px-2 py-1 rounded text-xs font-bold">{update.category}</span></td><td className="p-4 text-gray-500">{new Date(update.event_date).toDateString()}</td><td className="p-4 text-right"><CitadelHoldButton size="sm" icon={<Trash2 size={14} />} hint="Press and hold to remove this update" doneLabel="Removed" onHold={() => deleteUpdate(update.id)}>Hold</CitadelHoldButton></td></tr>))}{updates.length === 0 && <tr><td colSpan={4} className="p-8 text-center text-gray-400">No updates posted yet.</td></tr>}</tbody></table></div> </div> )}
           
-          {activeTab === 'students' && ( <div className="space-y-6 animate-in fade-in"> <h1 className="text-2xl font-bold text-gray-800">Primary/KG Students Database</h1> <div className="flex flex-col lg:flex-row gap-4 bg-white p-4 rounded-2xl shadow-sm border border-emerald-100 mb-6"> <div className="flex-1 relative"> <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-400" size={18} /> <input type="text" placeholder="Search by student name or admission number..." value={studentSearch} onChange={e => setStudentSearch(e.target.value)} className="w-full pl-12 p-3 bg-gray-50 border border-gray-200 rounded-xl outline-none text-gray-700 focus:ring-2 focus:ring-emerald-600 transition-all" /> </div> </div> <div className="bg-white rounded-2xl shadow-sm border border-emerald-100 overflow-x-auto"> <table className="w-full text-left text-sm"><thead className="bg-emerald-800 text-white"><tr><th className="p-4">Student</th><th className="p-4">Class</th><th className="p-4">Admission No</th><th className="p-4">Date of Birth</th><th className="p-4">Parent Phone</th><th className="p-4">Action</th></tr></thead> <tbody className="divide-y divide-emerald-50"> {filteredStudents.map(s => ( <tr key={s.id} className="hover:bg-emerald-50/50"> <td className="p-4 flex items-center gap-3"><div className="w-10 h-10 rounded-full bg-emerald-100 overflow-hidden shrink-0 border border-gray-200 flex items-center justify-center">{s.passport_url ? <img src={s.passport_url} className="w-full h-full object-cover"/> : <span className="font-bold text-emerald-700">{s.full_name[0]}</span>}</div><span className="font-bold text-gray-900">{s.full_name}</span></td> <td className="p-4">{s.current_class}</td><td className="p-4 font-mono text-sm">{s.admission_number}</td><td className="p-4">{s.dob || 'N/A'}</td><td className="p-4">{s.parent_phone}</td> <td className="p-4"><button onClick={() => deleteStudent(s.id)} className="text-red-500 hover:bg-red-50 p-2 rounded-lg transition-colors"><Trash2 size={16}/></button></td> </tr> ))} {filteredStudents.length === 0 && <tr><td colSpan={6} className="p-8 text-center text-gray-400">No students found.</td></tr>} </tbody> </table> </div> </div> )}
+          {activeTab === 'students' && ( <div className="space-y-6 animate-in fade-in"> <h1 className="text-2xl font-bold text-gray-800">Primary/KG Students Database</h1> <div className="flex flex-col lg:flex-row gap-4 bg-white p-4 rounded-2xl shadow-sm border border-emerald-100 mb-6"> <div className="flex-1 relative"> <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-400" size={18} /> <input type="text" placeholder="Search by student name or admission number..." value={studentSearch} onChange={e => setStudentSearch(e.target.value)} className="w-full pl-12 p-3 bg-gray-50 border border-gray-200 rounded-xl outline-none text-gray-700 focus:ring-2 focus:ring-emerald-600 transition-all" /> </div> </div> <div className="bg-white rounded-2xl shadow-sm border border-emerald-100 overflow-x-auto"> <table className="w-full text-left text-sm"><thead className="bg-emerald-800 text-white"><tr><th className="p-4">Student</th><th className="p-4">Class</th><th className="p-4">Admission No</th><th className="p-4">Date of Birth</th><th className="p-4">Parent Phone</th><th className="p-4">Action</th></tr></thead> <tbody className="divide-y divide-emerald-50"> {filteredStudents.map(s => ( <tr key={s.id} className="hover:bg-emerald-50/50"> <td className="p-4 flex items-center gap-3"><div className="w-10 h-10 rounded-full bg-emerald-100 overflow-hidden shrink-0 border border-gray-200 flex items-center justify-center">{s.passport_url ? <img src={s.passport_url} className="w-full h-full object-cover"/> : <span className="font-bold text-emerald-700">{s.full_name[0]}</span>}</div><span className="font-bold text-gray-900">{s.full_name}</span></td> <td className="p-4">{s.current_class}</td><td className="p-4 font-mono text-sm">{s.admission_number}</td><td className="p-4">{s.dob || 'N/A'}</td><td className="p-4">{s.parent_phone}</td> <td className="p-4"><CitadelHoldButton size="sm" icon={<Trash2 size={14} />} hint="Press and hold to delete this student" doneLabel="Deleted" onHold={() => deleteStudent(s.id)}>Hold</CitadelHoldButton></td> </tr> ))} {filteredStudents.length === 0 && <tr><td colSpan={6} className="p-8 text-center text-gray-400">No students found.</td></tr>} </tbody> </table> </div> </div> )}
           
-          {activeTab === 'teachers' && ( <div className="space-y-6 animate-in fade-in"> <h1 className="text-2xl font-bold text-gray-800">Primary Teachers Database</h1> <div className="flex flex-col lg:flex-row gap-4 bg-white p-4 rounded-2xl shadow-sm border border-emerald-100 mb-6"> <div className="flex-1 relative"><Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" size={18} /><input type="text" placeholder="Search teacher by name or email..." value={teacherSearch} onChange={e => setTeacherSearch(e.target.value)} className="w-full pl-10 p-2 bg-gray-50 border rounded-xl outline-none focus:ring-2 focus:ring-emerald-600" /></div> </div> <div className="bg-white rounded-2xl shadow-sm border border-emerald-100 overflow-x-auto"><table className="w-full text-left text-sm "><thead className="bg-emerald-800 text-white"><tr><th className="p-4">Name</th><th className="p-4">Role</th><th className="p-4">Assigned Class</th><th className="p-4">Email</th><th className="p-4">Action</th></tr></thead><tbody className="divide-y divide-emerald-50">{filteredTeachers.map(t => (<tr key={t.id} className="hover:bg-emerald-50/50 transition-colors"><td className="p-4 flex items-center gap-3"><div className="w-10 h-10 rounded-full bg-emerald-100 overflow-hidden shrink-0 border border-gray-200 flex items-center justify-center">{t.passport_url ? <img src={t.passport_url} className="w-full h-full object-cover"/> : <span className="font-bold text-emerald-700">{t.full_name[0]}</span>}</div><span className="font-bold text-gray-900">{t.full_name}</span></td><td className="p-4"><span className="bg-gray-100 text-gray-700 px-2 py-1 rounded text-xs font-bold uppercase tracking-wider">{t.role}</span></td><td className="p-4"><span className="bg-emerald-100 text-emerald-800 px-3 py-1 rounded-full text-xs font-bold">{t.assigned_class ? `${t.assigned_class}` : `Subject Teacher`}</span></td><td className="p-4 text-gray-600">{t.email}</td><td className="p-4"><button onClick={() => deleteStaff(t.id)} className="text-red-500 hover:bg-red-50 p-2 rounded-lg transition-colors"><Trash2 size={16}/></button></td></tr>))}{filteredTeachers.length === 0 && <tr><td colSpan={5} className="p-8 text-center text-gray-400">No primary teachers found.</td></tr>}</tbody></table></div> </div> )}
+          {activeTab === 'teachers' && ( <div className="space-y-6 animate-in fade-in"> <h1 className="text-2xl font-bold text-gray-800">Primary Teachers Database</h1> <div className="flex flex-col lg:flex-row gap-4 bg-white p-4 rounded-2xl shadow-sm border border-emerald-100 mb-6"> <div className="flex-1 relative"><Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" size={18} /><input type="text" placeholder="Search teacher by name or email..." value={teacherSearch} onChange={e => setTeacherSearch(e.target.value)} className="w-full pl-10 p-2 bg-gray-50 border rounded-xl outline-none focus:ring-2 focus:ring-emerald-600" /></div> </div> <div className="bg-white rounded-2xl shadow-sm border border-emerald-100 overflow-x-auto"><table className="w-full text-left text-sm "><thead className="bg-emerald-800 text-white"><tr><th className="p-4">Name</th><th className="p-4">Role</th><th className="p-4">Assigned Class</th><th className="p-4">Email</th><th className="p-4">Action</th></tr></thead><tbody className="divide-y divide-emerald-50">{filteredTeachers.map(t => (<tr key={t.id} className="hover:bg-emerald-50/50 transition-colors"><td className="p-4 flex items-center gap-3"><div className="w-10 h-10 rounded-full bg-emerald-100 overflow-hidden shrink-0 border border-gray-200 flex items-center justify-center">{t.passport_url ? <img src={t.passport_url} className="w-full h-full object-cover"/> : <span className="font-bold text-emerald-700">{t.full_name[0]}</span>}</div><span className="font-bold text-gray-900">{t.full_name}</span></td><td className="p-4"><span className="bg-gray-100 text-gray-700 px-2 py-1 rounded text-xs font-bold uppercase tracking-wider">{t.role}</span></td><td className="p-4"><span className="bg-emerald-100 text-emerald-800 px-3 py-1 rounded-full text-xs font-bold">{t.assigned_class ? `${t.assigned_class}` : `Subject Teacher`}</span></td><td className="p-4 text-gray-600">{t.email}</td><td className="p-4"><CitadelHoldButton size="sm" icon={<Trash2 size={14} />} hint="Press and hold to delete this teacher" doneLabel="Deleted" onHold={() => deleteStaff(t.id)}>Hold</CitadelHoldButton></td></tr>))}{filteredTeachers.length === 0 && <tr><td colSpan={5} className="p-8 text-center text-gray-400">No primary teachers found.</td></tr>}</tbody></table></div> </div> )}
           
-          {activeTab === 'settings' && ( <div className="space-y-6 animate-in fade-in"> <h1 className="text-2xl font-bold text-gray-800">School Configuration</h1> <div className="bg-white p-8 rounded-2xl shadow-sm border border-emerald-100 max-w-2xl"> <div className="mb-10 pb-10 border-b border-gray-100"> <div className="flex items-center gap-3 mb-6"> <div className="w-10 h-10 rounded-full bg-emerald-50 flex items-center justify-center text-emerald-600"><FileText size={20}/></div> <div><h3 className="font-bold text-gray-800">Current Academic Term</h3><p className="text-xs text-gray-500">This dictates where new results are uploaded to.</p></div> </div> <div className="grid grid-cols-2 gap-4 mb-4"> <div><label className="text-xs font-bold text-gray-500 uppercase mb-1 block">Active Session</label><div className="text-lg font-bold text-emerald-900">{globalSettings.session || 'Not Set'}</div></div> <div><label className="text-xs font-bold text-gray-500 uppercase mb-1 block">Active Term</label><div className="text-lg font-bold text-emerald-900">{globalSettings.term || 'Not Set'}</div></div> </div> <div className="grid grid-cols-1 md:grid-cols-2 gap-4 bg-gray-50 p-4 rounded-xl border border-gray-200"> <div> <label className="text-xs font-bold text-gray-500 uppercase mb-1 block">Update Session</label> <input type="text" value={newGlobalSession} onChange={(e) => setNewGlobalSession(e.target.value)} placeholder="e.g. 2025/2026" className="w-full p-3 border border-gray-300 rounded-xl focus:ring-2 focus:ring-emerald-500 outline-none" /> </div> <div> <label className="text-xs font-bold text-gray-500 uppercase mb-1 block">Update Term</label> <select value={newGlobalTerm} onChange={(e) => setNewGlobalTerm(e.target.value)} className="w-full p-3 border border-gray-300 rounded-xl focus:ring-2 focus:ring-emerald-500 outline-none"> <option>1st Term</option><option>2nd Term</option><option>3rd Term</option> </select> </div> <button onClick={updateGlobalSettings} disabled={loading} className="md:col-span-2 bg-emerald-600 text-white px-6 py-3 rounded-xl font-bold hover:bg-emerald-700 transition-all disabled:opacity-50"> {loading ? 'Saving...' : 'Update Term & Session'} </button> </div> </div> <div className="flex items-center gap-3 mb-6"><div className="w-10 h-10 rounded-full bg-emerald-50 flex items-center justify-center text-emerald-600"><Calendar size={20}/></div><div><h3 className="font-bold text-gray-800">Resumption Date</h3><p className="text-xs text-gray-500">Appears on Student Report Cards.</p></div></div> <div className="space-y-4"><div><label className="text-xs font-bold text-gray-500 uppercase mb-1 block">Current Setting</label><div className="text-lg font-bold text-emerald-900">{resumptionDate || 'Not Set'}</div></div><div className="pt-4 border-t border-gray-100"><label className="text-xs font-bold text-gray-500 uppercase mb-2 block">Update Date</label><div className="flex gap-4"><input type="text" placeholder="e.g. January 12th, 2026" className="flex-1 p-3 border border-gray-300 rounded-xl focus:ring-2 focus:ring-emerald-500 outline-none" value={newResumptionDate} onChange={(e) => setNewResumptionDate(e.target.value)} /><button onClick={updateResumptionDate} disabled={loading} className="bg-emerald-600 text-white px-6 py-3 rounded-xl font-bold hover:bg-emerald-700 transition-all disabled:opacity-50">{loading ? 'Saving...' : 'Save'}</button></div></div></div> </div> </div> )}
+          {activeTab === 'settings' && ( <div className="space-y-6 animate-in fade-in"> <h1 className="text-2xl font-bold text-gray-800">School Configuration</h1> <div className="bg-white p-8 rounded-2xl shadow-sm border border-emerald-100 max-w-2xl"> <div className="mb-10 pb-10 border-b border-gray-100"> <div className="flex items-center gap-3 mb-6"> <div className="w-10 h-10 rounded-full bg-emerald-50 flex items-center justify-center text-emerald-600"><FileText size={20}/></div> <div><h3 className="font-bold text-gray-800">Current Academic Term</h3><p className="text-xs text-gray-500">This dictates where new results are uploaded to.</p></div> </div> <div className="grid grid-cols-2 gap-4 mb-4"> <div><label className="text-xs font-bold text-gray-500 uppercase mb-1 block">Active Session</label><div className="text-lg font-bold text-emerald-900">{globalSettings.session || 'Not Set'}</div></div> <div><label className="text-xs font-bold text-gray-500 uppercase mb-1 block">Active Term</label><div className="text-lg font-bold text-emerald-900">{globalSettings.term || 'Not Set'}</div></div> </div> <div className="grid grid-cols-1 md:grid-cols-2 gap-4 bg-gray-50 p-4 rounded-xl border border-gray-200"> <div> <label className="text-xs font-bold text-gray-500 uppercase mb-1 block">Update Session</label> <input type="text" value={newGlobalSession} onChange={(e) => setNewGlobalSession(e.target.value)} placeholder="e.g. 2025/2026" className="w-full p-3 border border-gray-300 rounded-xl focus:ring-2 focus:ring-emerald-500 outline-none" /> </div> <div> <label className="text-xs font-bold text-gray-500 uppercase mb-1 block">Update Term</label> <select value={newGlobalTerm} onChange={(e) => setNewGlobalTerm(e.target.value)} className="w-full p-3 border border-gray-300 rounded-xl focus:ring-2 focus:ring-emerald-500 outline-none"> <option>1st Term</option><option>2nd Term</option><option>3rd Term</option> </select> </div> <div className="md:col-span-2 flex flex-col sm:flex-row sm:items-center gap-3"><CitadelHoldButton variant="emerald" size="md" className="w-full sm:w-auto" holdTime={1200} disabled={loading} hint="Press and hold to change the term & session" doneLabel="Updated" onHold={updateGlobalSettings}>Hold to update term & session</CitadelHoldButton><InlineStatus state={termStatus.status} theme="emerald" labels={{ running: "Updating…", done: "Term & session updated", failed: "Update failed" }} /></div> </div> </div> <div className="flex items-center gap-3 mb-6"><div className="w-10 h-10 rounded-full bg-emerald-50 flex items-center justify-center text-emerald-600"><Calendar size={20}/></div><div><h3 className="font-bold text-gray-800">Resumption Date</h3><p className="text-xs text-gray-500">Appears on Student Report Cards.</p></div></div> <div className="space-y-4"><div><label className="text-xs font-bold text-gray-500 uppercase mb-1 block">Current Setting</label><div className="text-lg font-bold text-emerald-900">{resumptionDate || 'Not Set'}</div></div><div className="pt-4 border-t border-gray-100"><label className="text-xs font-bold text-gray-500 uppercase mb-2 block">Update Date</label><div className="flex gap-4"><input type="text" placeholder="e.g. January 12th, 2026" className="flex-1 p-3 border border-gray-300 rounded-xl focus:ring-2 focus:ring-emerald-500 outline-none" value={newResumptionDate} onChange={(e) => setNewResumptionDate(e.target.value)} /><button onClick={updateResumptionDate} disabled={loading} className="bg-emerald-600 text-white px-6 py-3 rounded-xl font-bold hover:bg-emerald-700 transition-all disabled:opacity-50">{loading ? 'Saving...' : 'Save'}</button><InlineStatus state={resumeStatus.status} theme="emerald" labels={{ running: "Saving…", done: "Date saved", failed: "Not saved" }} /></div></div></div> </div> </div> )}
           </>
           )}
 
