@@ -681,6 +681,59 @@ const PrincipalDashboard = () => {
         );
       })()}
 
+      {selectedApprovedBatch && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-in fade-in">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden animate-in zoom-in-95">
+            <div className="bg-green-700 p-6 text-white flex justify-between items-center shrink-0">
+              <div>
+                <h2 className="text-xl font-bold flex items-center gap-2">{selectedApprovedBatch.class_level} - {selectedApprovedBatch.subject} <span className="bg-white text-green-800 text-xs px-2 py-0.5 rounded-full font-black">APPROVED</span></h2>
+                <p className="text-green-100 text-sm">{selectedApprovedBatch.student_count} Results Managed</p>
+              </div>
+              <button onClick={() => setSelectedApprovedBatch(null)} className="text-green-100 hover:text-white"><XCircle size={28}/></button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-6 bg-gray-50">
+              <div className="bg-white border rounded-xl shadow-sm overflow-x-auto">
+                <table className="w-full text-left text-sm whitespace-nowrap">
+                  <thead className="bg-gray-100 text-gray-700 font-bold border-b">
+                    <tr>
+                      <th className="p-4">Student Name</th>
+                      <th className="p-4 text-center">CA</th>
+                      <th className="p-4 text-center">Exam</th>
+                      <th className="p-4 text-center">Total</th>
+                      <th className="p-4 text-center">Grade</th>
+                      <th className="p-4 text-center">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-200">
+                    {selectedApprovedBatch.results.map((res: any) => {
+                      const ca = (Number(res.ca1_score) || 0) + (Number(res.ca2_score) || 0);
+                      const exam = Number(res.exam_score) || 0;
+                      const total = Number(res.total_score) || (ca + exam);
+                      return (
+                        <tr key={res.id} className="hover:bg-gray-50">
+                          <td className="p-4 font-medium text-gray-900">{res.student_name}</td>
+                          <td className="p-4 text-center text-gray-600">{ca}</td>
+                          <td className="p-4 text-center text-gray-600">{exam}</td>
+                          <td className="p-4 text-center font-bold text-blue-900">{total}</td>
+                          <td className="p-4 text-center font-bold">{secondaryGrade(total)}</td>
+                          <td className="p-4 text-center">
+                            <CitadelHoldButton size="sm" icon={<Trash2 size={14} />} disabled={loading} hint="Press and hold to delete this result" doneLabel="Deleted" onHold={() => deleteSingleResult(res.id)}>Hold</CitadelHoldButton>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <div className="p-6 bg-red-50 border-t border-red-100 flex justify-between items-center shrink-0">
+              <p className="text-xs text-red-400 max-w-sm">Warning: Deleting the batch removes all results permanently.</p>
+              <CitadelHoldButton size="lg" holdTime={2000} icon={<Trash2 size={18} />} disabled={loading} hint="Press and hold to delete the entire batch" doneLabel="Batch deleted" onHold={() => deleteBatchResults(selectedApprovedBatch)}>Hold to delete entire batch</CitadelHoldButton>
+            </div>
+          </div>
+        </div>
+      )}
+
       <aside className="hidden lg:block w-72 bg-[#111827] shrink-0"><SidebarContent /></aside>
       <Sheet open={isMobileMenuOpen} onOpenChange={setIsMobileMenuOpen}><SheetContent side="left" className="p-0 w-72 bg-[#111827] border-none"><SidebarContent /></SheetContent></Sheet>
 
@@ -695,71 +748,226 @@ const PrincipalDashboard = () => {
             <CitadelLoader steps={loadSteps} />
           ) : (
           <>
-          {activeTab === 'broadsheet' && broadsheetData.length > 0 && (
-            <div className="space-y-6 animate-in fade-in">
+          {activeTab === 'overview' && (
+            <div className="animate-in fade-in space-y-6">
               <div className="flex justify-between items-center">
-                <h1 className="text-2xl font-bold text-gray-800">{broadsheetClass} Master Broadsheet ({broadsheetTerm})</h1>
-                <button onClick={downloadBroadsheet} className="px-4 py-2 bg-green-600 text-white rounded-xl font-bold flex items-center gap-2 hover:bg-green-700"><Download size={18}/> Export CSV</button>
+                <h1 className="text-2xl font-bold text-gray-800">Dashboard Overview</h1>
+                <button onClick={() => { fetchPendingResults(); fetchApprovedResults(); toast.info("Data refreshed"); }} className="bg-blue-100 text-blue-700 p-2 rounded hover:bg-blue-200 transition-colors flex items-center gap-2 text-sm font-bold">
+                  <RefreshCw size={16} /> Refresh
+                </button>
               </div>
-              <div className="bg-white rounded-2xl shadow-sm border p-4 overflow-x-auto">
-                <table className="w-full text-left text-sm whitespace-nowrap border-collapse">
-                  <thead className="bg-[#1e3a8a] text-white">
-                    <tr>
-                      <th className="p-3 sticky left-0 bg-[#1e3a8a] border border-gray-300">Student Name</th>
-                      {broadsheetSubjects.map(sub => <th key={sub} className="p-3 border border-gray-300 text-center">{sub}</th>)}
-                      {broadsheetTerm === '3rd Term' ? (
-                        <>
-                          <th className="p-3 border border-gray-300 text-center">1st Term</th>
-                          <th className="p-3 border border-gray-300 text-center">2nd Term</th>
-                          <th className="p-3 border border-gray-300 text-center">3rd Term</th>
-                        </>
-                      ) : (
-                        <th className="p-3 border border-gray-300 text-center">Total</th>
-                      )}
-                      <th className="p-3 border border-gray-300 text-center">Average</th>
-                      {JUNIOR_CLASSES.includes(broadsheetClass) && <th className="p-3 border border-gray-300 text-center">Position</th>}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-200">
-                    {broadsheetData.map((student, index) => (
-                      <tr key={student.id} className="hover:bg-blue-50 transition-colors">
-                        <td className="p-3 font-bold text-gray-900 sticky left-0 bg-white border border-gray-300 drop-shadow-[2px_0_2px_rgba(0,0,0,0.02)]">{student.name}</td>
-                        {broadsheetSubjects.map(sub => (
-                          <td key={sub} className="p-3 text-gray-600 border border-gray-300 text-center font-medium">{student.scores[sub] !== undefined ? student.scores[sub] : <span className="text-gray-300">-</span>}</td>
-                        ))}
-                        {broadsheetTerm === '3rd Term' ? (
-                          <>
-                            <td className="p-3 font-bold text-blue-900 bg-blue-50/50 border border-gray-300 text-center">{student.t1Total}</td>
-                            <td className="p-3 font-bold text-blue-900 bg-blue-50/50 border border-gray-300 text-center">{student.t2Total}</td>
-                            <td className="p-3 font-bold text-blue-900 bg-blue-50/50 border border-gray-300 text-center">{student.term3Total}</td>
-                          </>
-                        ) : (
-                          <td className="p-3 font-bold text-blue-900 bg-blue-50/50 border border-gray-300 text-center">{student.total}</td>
-                        )}
-                        <td className="p-3 font-bold text-green-700 bg-green-50/50 border border-gray-300 text-center">{student.average}%</td>
-                        {JUNIOR_CLASSES.includes(broadsheetClass) && (
-                          <td className="p-3 font-bold text-orange-700 bg-orange-50/50 border border-gray-300 text-center">
-                            {index + 1}<sup className="text-[10px] ml-0.5 text-gray-500">{index + 1 === 1 ? 'st' : index + 1 === 2 ? 'nd' : index + 1 === 3 ? 'rd' : 'th'}</sup>
-                          </td>
-                        )}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-
-                <div className="mt-20 flex justify-between px-4 text-sm font-bold text-gray-800">
-                  <div className="text-center">
-                    <div className="w-40 md:w-56 border-b-2 border-gray-800 mb-2"></div>
-                    <p>Class Teacher's Signature</p>
-                    <p className="text-xs text-gray-500 font-medium mt-1 uppercase tracking-widest">{formTeacherName}</p>
-                  </div>
-                  <div className="text-center">
-                    <div className="w-40 md:w-56 border-b-2 border-gray-800 mb-2"></div>
-                    <p>Principal's Signature</p>
-                    <p className="text-xs text-gray-500 font-medium mt-1 uppercase tracking-widest">{principalProfile?.full_name}</p>
-                  </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+                <div className="bg-white p-6 rounded-2xl shadow-sm border border-blue-100">
+                  <h3 className="text-gray-500 font-bold text-sm uppercase">Students (Secondary)</h3>
+                  <p className="text-4xl font-bold text-blue-900 mt-2">{stats.students}</p>
+                </div>
+                <div className="bg-white p-6 rounded-2xl shadow-sm border border-blue-100">
+                  <h3 className="text-gray-500 font-bold text-sm uppercase">Teachers (Secondary)</h3>
+                  <p className="text-4xl font-bold text-blue-900 mt-2">{stats.teachers}</p>
+                </div>
+                <div className="bg-white p-6 rounded-2xl shadow-sm border border-blue-100">
+                  <h3 className="text-gray-500 font-bold text-sm uppercase">Pending Approvals</h3>
+                  <p className="text-4xl font-bold text-orange-500 mt-2">{stats.pendingResults}</p>
                 </div>
               </div>
+              <div className="bg-white p-6 rounded-2xl shadow-sm border border-blue-100">
+                <div className="flex items-center justify-between mb-4">
+                  <h3 className="font-bold text-gray-800">Term Checklist</h3>
+                  <span className="text-xs font-bold text-gray-400">{setupDone} of {setupChecklist.length} done</span>
+                </div>
+                <div className="space-y-1">
+                  {setupChecklist.map(item => (
+                    <button key={item.label} onClick={() => setActiveTab(item.tab)} className="w-full text-left flex items-center justify-between hover:bg-blue-50/50 rounded-lg px-2 py-2 transition-colors">
+                      <CitadelStatus theme="blue" size={20} fontSize={14} status={item.done ? 'done' : 'pending'} label={item.label} strike />
+                      {!item.done && <span className="text-xs font-bold text-blue-700">Open →</span>}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'approvals' && (
+            <div className="space-y-6 animate-in fade-in">
+              <div className="flex justify-between items-center">
+                <h1 className="text-2xl font-bold text-gray-800">Result Approvals</h1>
+                <span className="bg-blue-100 text-blue-800 px-3 py-1 rounded-full text-xs font-bold">{pendingBatches.length} Batches Pending</span>
+              </div>
+
+              <div className="bg-white p-4 rounded-2xl shadow-sm border border-blue-100 flex items-center relative">
+                <Search className="text-gray-400 absolute left-6" size={18} />
+                <input type="text" placeholder="Search by class, subject, or teacher..." value={pendingSearch} onChange={e => setPendingSearch(e.target.value)} className="w-full pl-12 p-2 bg-transparent outline-none text-gray-700 font-medium" />
+              </div>
+
+              {pendingLoading ? (
+                <CitadelLoader block theme="blue" label="Loading pending results…" />
+              ) : filteredPendingBatches.length > 0 ? (
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                  {filteredPendingBatches.map(batch => (
+                    <div key={batch.id} onClick={() => openPendingBatch(batch)} className="bg-white border border-gray-200 p-6 rounded-2xl shadow-sm hover:shadow-md hover:border-blue-300 transition-all cursor-pointer group">
+                      <div className="flex justify-between items-start mb-4">
+                        <div className="w-12 h-12 rounded-xl bg-blue-50 flex items-center justify-center text-blue-600 group-hover:bg-blue-600 group-hover:text-white transition-colors"><FileCheck size={24} /></div>
+                        <CitadelStatus theme="blue" color="#c2410c" status="pending" size={16} fontSize={12} label="Pending" />
+                      </div>
+                      <h3 className="text-lg font-bold text-gray-800">{batch.subject}</h3>
+                      <p className="text-sm font-medium text-gray-500 mb-1">{batch.class_level}</p>
+                      <div className="text-[10px] bg-gray-100 text-gray-500 px-2 py-1 rounded mt-2 inline-block font-bold tracking-widest uppercase">{globalSettings.term} • {globalSettings.session}</div>
+                      <div className="flex items-center gap-3 text-xs text-gray-400 border-t pt-4 mt-4">
+                        <User size={14} /> <span className="truncate">{batch.teacher_name}</span>
+                        <span className="ml-auto font-bold text-gray-600">{batch.student_count} Students</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="bg-white p-12 text-center rounded-2xl border border-dashed border-gray-300 text-gray-400">
+                  <CheckCircle size={48} className="mx-auto mb-3 opacity-20 text-blue-500"/>
+                  <p>{pendingSearch ? "No batches match your search." : "No pending results."}</p>
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeTab === 'manage-results' && (
+            <div className="space-y-6 animate-in fade-in">
+              <div className="flex justify-between items-center">
+                <div>
+                  <h1 className="text-2xl font-bold text-gray-800">Manage Approved Results</h1>
+                  <p className="text-gray-500 text-sm mt-1">View or delete results that have already been approved.</p>
+                </div>
+                <span className="bg-green-100 text-green-800 px-3 py-1 rounded-full text-xs font-bold">{approvedBatches.length} Batches</span>
+              </div>
+
+              <div className="bg-white p-4 rounded-2xl shadow-sm border border-green-100 flex items-center relative">
+                <Search className="text-gray-400 absolute left-6" size={18} />
+                <input type="text" placeholder="Search by class, subject, or teacher..." value={approvedSearch} onChange={e => setApprovedSearch(e.target.value)} className="w-full pl-12 p-2 bg-transparent outline-none text-gray-700 font-medium" />
+              </div>
+
+              {approvedLoading ? (
+                <CitadelLoader block theme="blue" label="Loading approved results…" />
+              ) : filteredApprovedBatches.length > 0 ? (
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                  {filteredApprovedBatches.map(batch => (
+                    <div key={batch.id} onClick={() => openApprovedBatch(batch)} className="bg-white border border-gray-200 p-6 rounded-2xl shadow-sm hover:shadow-md hover:border-green-300 transition-all cursor-pointer group">
+                      <div className="flex justify-between items-start mb-4">
+                        <div className="w-12 h-12 rounded-xl bg-green-50 flex items-center justify-center text-green-600 group-hover:bg-green-600 group-hover:text-white transition-colors"><FileCheck size={24} /></div>
+                        <CitadelStatus theme="blue" status="done" size={16} fontSize={12} label="Approved" />
+                      </div>
+                      <h3 className="text-lg font-bold text-gray-800">{batch.subject}</h3>
+                      <p className="text-sm font-medium text-gray-500 mb-1">{batch.class_level}</p>
+                      <div className="text-[10px] bg-gray-100 text-gray-500 px-2 py-1 rounded mt-2 inline-block font-bold tracking-widest uppercase">{globalSettings.term} • {globalSettings.session}</div>
+                      <div className="flex items-center gap-3 text-xs text-gray-400 border-t pt-4 mt-4">
+                        <User size={14} /> <span className="truncate">{batch.teacher_name}</span>
+                        <span className="ml-auto font-bold text-gray-600">{batch.student_count} Students</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="bg-white p-12 text-center rounded-2xl border border-dashed border-gray-300 text-gray-400">
+                  <Archive size={48} className="mx-auto mb-3 opacity-20 text-gray-400"/>
+                  <p>{approvedSearch ? "No approved batches match your search." : "No approved results to manage."}</p>
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeTab === 'broadsheet' && (
+            <div className="space-y-6 animate-in fade-in">
+              <div>
+                <h1 className="text-2xl font-bold text-gray-800">Master Broadsheet</h1>
+                <p className="text-sm text-gray-500">Generate and export cumulative class performance sheets.</p>
+              </div>
+
+              <div className="bg-white p-6 rounded-2xl shadow-sm border border-blue-100 grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
+                <div>
+                  <label className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-2 block">Select Class</label>
+                  <select value={broadsheetClass} onChange={(e) => setBroadsheetClass(e.target.value)} className="w-full p-3 bg-gray-50 border rounded-xl font-bold outline-none focus:border-blue-500">
+                    <option value="">-- Choose Class --</option>
+                    {SECONDARY_CLASSES.map(c => <option key={c} value={c}>{c}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-2 block">Select Term</label>
+                  <select value={broadsheetTerm} onChange={(e) => setBroadsheetTerm(e.target.value)} className="w-full p-3 bg-gray-50 border rounded-xl font-bold outline-none focus:border-blue-500">
+                    <option value="">-- Choose Term --</option>
+                    <option value="1st Term">1st Term</option>
+                    <option value="2nd Term">2nd Term</option>
+                    <option value="3rd Term">3rd Term</option>
+                  </select>
+                </div>
+                <button onClick={fetchBroadsheet} disabled={loadingBroadsheet} className="w-full py-3 px-6 bg-[#1e3a8a] text-white font-bold rounded-xl hover:bg-blue-900 transition-colors">
+                  {loadingBroadsheet ? "Generating..." : "Generate Broadsheet"}
+                </button>
+              </div>
+
+              {broadsheetData.length > 0 && (
+                <div className="space-y-6 animate-in fade-in">
+                  <div className="flex justify-between items-center">
+                    <h2 className="text-xl font-bold text-gray-800">{broadsheetClass} Master Broadsheet ({broadsheetTerm})</h2>
+                    <button onClick={downloadBroadsheet} className="px-4 py-2 bg-green-600 text-white rounded-xl font-bold flex items-center gap-2 hover:bg-green-700"><Download size={18}/> Export CSV</button>
+                  </div>
+                  <div className="bg-white rounded-2xl shadow-sm border p-4 overflow-x-auto">
+                    <table className="w-full text-left text-sm whitespace-nowrap border-collapse">
+                      <thead className="bg-[#1e3a8a] text-white">
+                        <tr>
+                          <th className="p-3 sticky left-0 bg-[#1e3a8a] border border-gray-300">Student Name</th>
+                          {broadsheetSubjects.map(sub => <th key={sub} className="p-3 border border-gray-300 text-center">{sub}</th>)}
+                          {broadsheetTerm === '3rd Term' ? (
+                            <>
+                              <th className="p-3 border border-gray-300 text-center">1st Term</th>
+                              <th className="p-3 border border-gray-300 text-center">2nd Term</th>
+                              <th className="p-3 border border-gray-300 text-center">3rd Term</th>
+                            </>
+                          ) : (
+                            <th className="p-3 border border-gray-300 text-center">Total</th>
+                          )}
+                          <th className="p-3 border border-gray-300 text-center">Average</th>
+                          {JUNIOR_CLASSES.includes(broadsheetClass) && <th className="p-3 border border-gray-300 text-center">Position</th>}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-200">
+                        {broadsheetData.map((student, index) => (
+                          <tr key={student.id} className="hover:bg-blue-50 transition-colors">
+                            <td className="p-3 font-bold text-gray-900 sticky left-0 bg-white border border-gray-300 drop-shadow-[2px_0_2px_rgba(0,0,0,0.02)]">{student.name}</td>
+                            {broadsheetSubjects.map(sub => (
+                              <td key={sub} className="p-3 text-gray-600 border border-gray-300 text-center font-medium">{student.scores[sub] !== undefined ? student.scores[sub] : <span className="text-gray-300">-</span>}</td>
+                            ))}
+                            {broadsheetTerm === '3rd Term' ? (
+                              <>
+                                <td className="p-3 font-bold text-blue-900 bg-blue-50/50 border border-gray-300 text-center">{student.t1Total}</td>
+                                <td className="p-3 font-bold text-blue-900 bg-blue-50/50 border border-gray-300 text-center">{student.t2Total}</td>
+                                <td className="p-3 font-bold text-blue-900 bg-blue-50/50 border border-gray-300 text-center">{student.term3Total}</td>
+                              </>
+                            ) : (
+                              <td className="p-3 font-bold text-blue-900 bg-blue-50/50 border border-gray-300 text-center">{student.total}</td>
+                            )}
+                            <td className="p-3 font-bold text-green-700 bg-green-50/50 border border-gray-300 text-center">{student.average}%</td>
+                            {JUNIOR_CLASSES.includes(broadsheetClass) && (
+                              <td className="p-3 font-bold text-orange-700 bg-orange-50/50 border border-gray-300 text-center">
+                                {index + 1}<sup className="text-[10px] ml-0.5 text-gray-500">{index + 1 === 1 ? 'st' : index + 1 === 2 ? 'nd' : index + 1 === 3 ? 'rd' : 'th'}</sup>
+                              </td>
+                            )}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+
+                    <div className="mt-20 flex justify-between px-4 text-sm font-bold text-gray-800">
+                      <div className="text-center">
+                        <div className="w-40 md:w-56 border-b-2 border-gray-800 mb-2"></div>
+                        <p>Class Teacher's Signature</p>
+                        <p className="text-xs text-gray-500 font-medium mt-1 uppercase tracking-widest">{formTeacherName}</p>
+                      </div>
+                      <div className="text-center">
+                        <div className="w-40 md:w-56 border-b-2 border-gray-800 mb-2"></div>
+                        <p>Principal's Signature</p>
+                        <p className="text-xs text-gray-500 font-medium mt-1 uppercase tracking-widest">{principalProfile?.full_name}</p>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
