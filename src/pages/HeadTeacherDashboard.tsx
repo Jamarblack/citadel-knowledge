@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
-import { LayoutDashboard, Users, FileCheck, LogOut, Archive, Menu, CheckCircle, XCircle, User, AlertTriangle, Camera, Settings, Calendar, Megaphone, Trash2, Plus, GraduationCap, UserPlus, TrendingUp, Filter, Search, FileText, RefreshCw, Download } from "lucide-react";
+import { LayoutDashboard, Users, FileCheck, LogOut, Archive, Menu, CheckCircle, XCircle, User, Camera, Settings, Calendar, Megaphone, Trash2, Plus, GraduationCap, UserPlus, TrendingUp, Search, FileText, RefreshCw, Download } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 import { toast } from "sonner";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
@@ -407,63 +407,105 @@ const HeadTeacherDashboard = () => {
   const destArms = classArmsMap[promoToBase] || [];
   const destHasArms = !isGraduate && destArms.length > 0;
 
-  // live preview of where each ticked student will land (shown before the hold-to-promote button)
+  // Always keep all destination classes available (including promoFromBase for arm reassignments)
+  const destinationClassOptions = Object.keys(classArmsMap);
+
+  const resolveStudentDest = (student: any): string | null => {
+    if (!promoToBase) return null;
+    if (isGraduate) return 'Graduated';
+    if (destHasArms) {
+      const arm = promoArmMap[student.id];
+      return arm ? `${promoToBase} ${arm}` : null;
+    }
+    return promoToBase;
+  };
+
   const promoSummary: Record<string, number> = {};
-  if (promoToBase) {
-    promoSourceStudents.filter(s => selectedPromoIds.includes(s.id)).forEach(s => {
-      const dest = isGraduate ? 'Graduated' : destHasArms ? (promoArmMap[s.id] ? `${promoToBase} ${promoArmMap[s.id]}` : `${promoToBase} · no arm yet`) : promoToBase;
-      promoSummary[dest] = (promoSummary[dest] || 0) + 1;
-    });
+  if (promoFromBase && promoToBase) {
+    promoSourceStudents
+      .filter(s => selectedPromoIds.includes(s.id))
+      .forEach(s => {
+        const dest = resolveStudentDest(s);
+        if (dest && dest.trim() !== (s.current_class || '').trim()) {
+          promoSummary[dest] = (promoSummary[dest] || 0) + 1;
+        }
+      });
   }
 
-  // everyone starts ticked ("will be promoted"); untick anyone repeating
-  useEffect(() => {
-    setSelectedPromoIds(promoSourceStudents.map(s => s.id));
-    setPromoArmMap({});
-    setBulkTargetIds([]);
-    setBulkArm("");
-  }, [promoFromBase, promoFromArm, promoToBase]);
-
   const handlePromotion = async () => {
-    if (!promoFromBase || !promoToBase) return toast.error("Select the source and destination classes.");
+    if (!promoFromBase || !promoToBase) {
+      return toast.error("Select the source and destination classes.");
+    }
+
     const chosen = promoSourceStudents.filter(s => selectedPromoIds.includes(s.id));
-    if (chosen.length === 0) return toast.error("No students selected.");
+    if (chosen.length === 0) {
+      return toast.error("No students selected.");
+    }
 
     if (destHasArms) {
       const missing = chosen.filter(s => !promoArmMap[s.id]);
-      if (missing.length > 0) return toast.error(`${missing.length} selected student(s) have no arm assigned yet.`);
+      if (missing.length > 0) {
+        return toast.error(`${missing.length} selected student(s) have no arm assigned yet.`);
+      }
     }
 
-    // group students by destination class so we do one update per class
+    // Filter out any student whose exact destination matches their exact current_class
+    const movable = chosen.filter(s => {
+      const dest = resolveStudentDest(s);
+      return dest && dest.trim() !== (s.current_class || '').trim();
+    });
+
+    if (movable.length === 0) {
+      return toast.error("Selected students are already in that exact class and arm.");
+    }
+
     const groups: Record<string, string[]> = {};
-    chosen.forEach(s => {
-      const dest = isGraduate ? 'Graduated' : destHasArms ? `${promoToBase} ${promoArmMap[s.id]}` : promoToBase;
+    movable.forEach(s => {
+      const dest = resolveStudentDest(s)!;
       (groups[dest] ||= []).push(s.id);
     });
+
     const entries = Object.entries(groups);
     const mark = (i: number, state: 'pending' | 'running' | 'done' | 'failed') =>
       setPromoProgress(p => p.map((x, j) => (j === i ? { ...x, state } : x)));
 
     setLoading(true);
-    setPromoProgress(entries.map(([c, ids]) => ({ label: `${c} · ${ids.length} student${ids.length > 1 ? 's' : ''}`, state: 'pending' as const })));
+    setPromoProgress(
+      entries.map(([c, ids]) => ({
+        label: `${c} · ${ids.length} student${ids.length > 1 ? 's' : ''}`,
+        state: 'pending' as const,
+      }))
+    );
+
     let step = 0;
     try {
       for (; step < entries.length; step++) {
         const [dest, ids] = entries[step];
         mark(step, 'running');
-        const { error } = await supabase.from('students').update({ current_class: dest }).in('id', ids);
+        const { error } = await supabase
+          .from('students')
+          .update({ current_class: dest })
+          .in('id', ids);
         if (error) throw error;
         mark(step, 'done');
       }
-      toast.success(`${chosen.length} student(s) ${isGraduate ? 'graduated' : 'promoted'} successfully!`);
-      setPromoFromBase(""); setPromoFromArm(""); setPromoToBase("");
-      fetchStudents(); fetchStats();
+
+      toast.success(`${movable.length} student(s) ${isGraduate ? 'graduated' : 'updated'} successfully!`);
+      setPromoFromBase("");
+      setPromoFromArm("");
+      setPromoToBase("");
+      setPromoArmMap({});
+      setSelectedPromoIds([]);
+      fetchStudents();
+      fetchStats();
       setTimeout(() => setPromoProgress([]), 4000);
     } catch (error: any) {
       console.error(error);
       mark(step, 'failed');
       toast.error(error.message);
-    } finally { setLoading(false); }
+    } finally {
+      setLoading(false);
+    }
   };
 
   const filteredPendingBatches = pendingBatches.filter(b => 
@@ -694,7 +736,7 @@ const HeadTeacherDashboard = () => {
             </div> 
           )}
 
-          {activeTab === 'broadsheet' && ( <div className="space-y-6 animate-in fade-in"> <style>{`@media print { body * { visibility: hidden; } #broadsheet-print-area, #broadsheet-print-area * { visibility: visible; } #broadsheet-print-area { position: absolute; left: 0; top: 0; width: 100%; } @page { size: landscape; margin: 10mm; } * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; } }`}</style> <div className="flex flex-col sm:flex-row sm:justify-between sm:items-end gap-4 print-hide"> <div className="space-y-1"> <h1 className="text-2xl font-bold text-gray-800">Master Broadsheet</h1> <p className="text-gray-500 text-sm">Select a class to generate the official result overview.</p> </div> {broadsheetData.length > 0 && ( <button onClick={() => window.print()} className="w-full sm:w-auto px-6 py-3 bg-emerald-800 text-white font-bold rounded-xl hover:bg-emerald-900 transition-all shadow-md flex items-center justify-center gap-2 shrink-0"> <Download size={18} /> Download PDF </button> )} </div> <div className="flex flex-col sm:flex-row gap-4 bg-white p-4 rounded-2xl shadow-sm border border-emerald-100 print-hide items-end"> <div className="w-full"> <label className="text-xs font-bold text-gray-400 uppercase">1. Select Class</label> <select value={broadsheetBaseClass} onChange={e => { setBroadsheetBaseClass(e.target.value); setBroadsheetArm(""); setBroadsheetData([]); }} className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl outline-none focus:ring-2 focus:ring-emerald-600 font-bold text-emerald-900"> <option value="">-- Select Class --</option> {Object.keys(CLASS_ARMS).map(c => <option key={c} value={c}>{c}</option>)} </select> </div> {CLASS_ARMS[broadsheetBaseClass]?.length > 0 && ( <div className="w-full"> <label className="text-xs font-bold text-emerald-600 uppercase">2. Select Arm</label> <select value={broadsheetArm} onChange={e => { setBroadsheetArm(e.target.value); setBroadsheetData([]); }} className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl outline-none focus:ring-2 focus:ring-emerald-600 font-bold text-emerald-900"> <option value="">-- Select Arm --</option> {CLASS_ARMS[broadsheetBaseClass].map(a => <option key={a} value={a}>{a}</option>)} </select> </div> )} <button onClick={fetchBroadsheet} disabled={loadingBroadsheet || !broadsheetBaseClass} className="w-full sm:w-auto px-8 py-3 bg-emerald-600 text-white font-bold rounded-xl hover:bg-emerald-700 transition-all shadow-md flex items-center justify-center gap-2 disabled:opacity-50"> {loadingBroadsheet ? <RefreshCw className="animate-spin" size={18}/> : <FileText size={18}/>} Preview </button> </div> {loadingBroadsheet && ( <div className="print-hide"><CitadelLoader block theme="emerald" label="Building broadsheet…" /></div> )} {broadsheetData.length > 0 && ( <div id="broadsheet-print-area" className="bg-white p-6 md:p-10 rounded-2xl shadow-sm border border-emerald-100 relative"> <div className="text-center mb-8 border-b-2 border-emerald-800 pb-6"> <img src={logo} alt="Logo" className="w-20 h-20 mx-auto mb-3" /> <h2 className="text-2xl md:text-3xl font-black uppercase text-emerald-800 tracking-wide">Citadel of Knowledge International School</h2> <p className="text-md font-bold text-gray-500 mt-1 uppercase tracking-widest">Master Broadsheet Report</p> <div className="flex flex-wrap justify-center gap-4 md:gap-12 mt-6 text-sm font-bold text-emerald-800 bg-emerald-50 py-3 px-6 rounded-xl border border-emerald-100 w-fit mx-auto"> <span>CLASS: <span className="text-gray-700">{broadsheetArm ? `${broadsheetBaseClass} ${broadsheetArm}` : broadsheetBaseClass}</span></span> <span>TERM: <span className="text-gray-700">{globalSettings?.term}</span></span> <span>SESSION: <span className="text-gray-700">{globalSettings?.session}</span></span> </div> </div> <div className="overflow-x-auto print:overflow-visible"> <table className="w-full text-left text-sm whitespace-nowrap border-collapse border border-gray-300"> <thead className="bg-emerald-800 text-white"> <tr> <th className="p-3 border border-gray-300 sticky left-0 bg-emerald-800 z-10">Student Name</th> {broadsheetSubjects.map(sub => <th key={sub} className="p-3 border border-gray-300 text-center">{sub.substring(0, 8)}.</th>)} <th className="p-3 font-bold text-yellow-300 border border-gray-300 text-center bg-emerald-900">Total</th> <th className="p-3 font-bold text-emerald-300 border border-gray-300 text-center bg-emerald-900">Avg (%)</th> <th className="p-3 font-bold text-orange-300 border border-gray-300 text-center bg-emerald-900">Pos</th> </tr> </thead> <tbody className="divide-y divide-gray-200"> {broadsheetData.map((student, index) => ( <tr key={student.id} className="hover:bg-emerald-50 transition-colors"> <td className="p-3 font-bold text-gray-900 sticky left-0 bg-white border border-gray-300 drop-shadow-[2px_0_2px_rgba(0,0,0,0.02)]">{student.name}</td> {broadsheetSubjects.map(sub => { const isExcluded = isExcludedFromTotal(sub, broadsheetArm ? `${broadsheetBaseClass} ${broadsheetArm}` : broadsheetBaseClass); return <td key={sub} className={`p-3 text-gray-600 border border-gray-300 text-center font-medium ${isExcluded ? 'bg-orange-50/50' : ''}`}>{student.scores[sub] !== undefined ? student.scores[sub] : <span className="text-gray-300">-</span>}</td>; })} <td className="p-3 font-bold text-emerald-900 bg-emerald-50/50 border border-gray-300 text-center">{student.total}</td> <td className="p-3 font-bold text-emerald-700 bg-emerald-100/50 border border-gray-300 text-center">{student.average}%</td> <td className="p-3 font-bold text-orange-700 bg-orange-50/50 border border-gray-300 text-center"> {index + 1}<sup className="text-[10px] ml-0.5 text-gray-500">{index + 1 === 1 ? 'st' : index + 1 === 2 ? 'nd' : index + 1 === 3 ? 'rd' : 'th'}</sup> </td> </tr> ))} </tbody> </table> </div> <div className="mt-20 flex justify-between px-4 text-sm font-bold text-gray-800"> <div className="text-center"> <div className="w-40 md:w-56 border-b-2 border-gray-800 mb-2"></div> <p>Class Teacher's Signature</p> <p className="text-xs text-gray-500 font-medium mt-1 uppercase tracking-widest">{formTeacherName}</p> </div> <div className="text-center"> <div className="w-40 md:w-56 border-b-2 border-gray-800 mb-2"></div> <p>Head Teacher's Signature</p> <p className="text-xs text-gray-500 font-medium mt-1 uppercase tracking-widest">{headProfile?.full_name}</p> </div> </div> </div> )} </div> )}
+          {activeTab === 'broadsheet' && ( <div className="space-y-6 animate-in fade-in"> <style>{`@media print { body * { visibility: hidden; } #broadsheet-print-area, #broadsheet-print-area * { visibility: visible; } #broadsheet-print-area { position: absolute; left: 0; top: 0; width: 100%; } @page { size: landscape; margin: 10mm; } * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; } }`}</style> <div className="flex flex-col sm:flex-row sm:justify-between sm:items-end gap-4 print-hide"> <div className="space-y-1"> <h1 className="text-2xl font-bold text-gray-800">Master Broadsheet</h1> <p className="text-gray-500 text-sm">Select a class to generate the official result overview.</p> </div> {broadsheetData.length > 0 && ( <button onClick={() => window.print()} className="w-full sm:w-auto px-6 py-3 bg-emerald-800 text-white font-bold rounded-xl hover:bg-emerald-900 transition-all shadow-md flex items-center justify-center gap-2 shrink-0"> <Download size={18} /> Download PDF </button> )} </div> <div className="flex flex-col sm:flex-row gap-4 bg-white p-4 rounded-2xl shadow-sm border border-emerald-100 print-hide items-end"> <div className="w-full"> <label className="text-xs font-bold text-gray-400 uppercase">1. Select Class</label> <select value={broadsheetBaseClass} onChange={e => { setBroadsheetBaseClass(e.target.value); setBroadsheetArm(""); setBroadsheetData([]); }} className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl outline-none focus:ring-2 focus:ring-emerald-600 font-bold text-emerald-900"> <option value="">-- Select Class --</option> {Object.keys(classArmsMap).map(c => <option key={c} value={c}>{c}</option>)} </select> </div> {classArmsMap[broadsheetBaseClass]?.length > 0 && ( <div className="w-full"> <label className="text-xs font-bold text-emerald-600 uppercase">2. Select Arm</label> <select value={broadsheetArm} onChange={e => { setBroadsheetArm(e.target.value); setBroadsheetData([]); }} className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl outline-none focus:ring-2 focus:ring-emerald-600 font-bold text-emerald-900"> <option value="">-- Select Arm --</option> {classArmsMap[broadsheetBaseClass].map(a => <option key={a} value={a}>{a}</option>)} </select> </div> )} <button onClick={fetchBroadsheet} disabled={loadingBroadsheet || !broadsheetBaseClass} className="w-full sm:w-auto px-8 py-3 bg-emerald-600 text-white font-bold rounded-xl hover:bg-emerald-700 transition-all shadow-md flex items-center justify-center gap-2 disabled:opacity-50"> {loadingBroadsheet ? <RefreshCw className="animate-spin" size={18}/> : <FileText size={18}/>} Preview </button> </div> {loadingBroadsheet && ( <div className="print-hide"><CitadelLoader block theme="emerald" label="Building broadsheet…" /></div> )} {broadsheetData.length > 0 && ( <div id="broadsheet-print-area" className="bg-white p-6 md:p-10 rounded-2xl shadow-sm border border-emerald-100 relative"> <div className="text-center mb-8 border-b-2 border-emerald-800 pb-6"> <img src={logo} alt="Logo" className="w-20 h-20 mx-auto mb-3" /> <h2 className="text-2xl md:text-3xl font-black uppercase text-emerald-800 tracking-wide">Citadel of Knowledge International School</h2> <p className="text-md font-bold text-gray-500 mt-1 uppercase tracking-widest">Master Broadsheet Report</p> <div className="flex flex-wrap justify-center gap-4 md:gap-12 mt-6 text-sm font-bold text-emerald-800 bg-emerald-50 py-3 px-6 rounded-xl border border-emerald-100 w-fit mx-auto"> <span>CLASS: <span className="text-gray-700">{broadsheetArm ? `${broadsheetBaseClass} ${broadsheetArm}` : broadsheetBaseClass}</span></span> <span>TERM: <span className="text-gray-700">{globalSettings?.term}</span></span> <span>SESSION: <span className="text-gray-700">{globalSettings?.session}</span></span> </div> </div> <div className="overflow-x-auto print:overflow-visible"> <table className="w-full text-left text-sm whitespace-nowrap border-collapse border border-gray-300"> <thead className="bg-emerald-800 text-white"> <tr> <th className="p-3 border border-gray-300 sticky left-0 bg-emerald-800 z-10">Student Name</th> {broadsheetSubjects.map(sub => <th key={sub} className="p-3 border border-gray-300 text-center">{sub.substring(0, 8)}.</th>)} <th className="p-3 font-bold text-yellow-300 border border-gray-300 text-center bg-emerald-900">Total</th> <th className="p-3 font-bold text-emerald-300 border border-gray-300 text-center bg-emerald-900">Avg (%)</th> <th className="p-3 font-bold text-orange-300 border border-gray-300 text-center bg-emerald-900">Pos</th> </tr> </thead> <tbody className="divide-y divide-gray-200"> {broadsheetData.map((student, index) => ( <tr key={student.id} className="hover:bg-emerald-50 transition-colors"> <td className="p-3 font-bold text-gray-900 sticky left-0 bg-white border border-gray-300 drop-shadow-[2px_0_2px_rgba(0,0,0,0.02)]">{student.name}</td> {broadsheetSubjects.map(sub => { const isExcluded = isExcludedFromTotal(sub, broadsheetArm ? `${broadsheetBaseClass} ${broadsheetArm}` : broadsheetBaseClass); return <td key={sub} className={`p-3 text-gray-600 border border-gray-300 text-center font-medium ${isExcluded ? 'bg-orange-50/50' : ''}`}>{student.scores[sub] !== undefined ? student.scores[sub] : <span className="text-gray-300">-</span>}</td>; })} <td className="p-3 font-bold text-emerald-900 bg-emerald-50/50 border border-gray-300 text-center">{student.total}</td> <td className="p-3 font-bold text-emerald-700 bg-emerald-100/50 border border-gray-300 text-center">{student.average}%</td> <td className="p-3 font-bold text-orange-700 bg-orange-50/50 border border-gray-300 text-center"> {index + 1}<sup className="text-[10px] ml-0.5 text-gray-500">{index + 1 === 1 ? 'st' : index + 1 === 2 ? 'nd' : index + 1 === 3 ? 'rd' : 'th'}</sup> </td> </tr> ))} </tbody> </table> </div> <div className="mt-20 flex justify-between px-4 text-sm font-bold text-gray-800"> <div className="text-center"> <div className="w-40 md:w-56 border-b-2 border-gray-800 mb-2"></div> <p>Class Teacher's Signature</p> <p className="text-xs text-gray-500 font-medium mt-1 uppercase tracking-widest">{formTeacherName}</p> </div> <div className="text-center"> <div className="w-40 md:w-56 border-b-2 border-gray-800 mb-2"></div> <p>Head Teacher's Signature</p> <p className="text-xs text-gray-500 font-medium mt-1 uppercase tracking-widest">{headProfile?.full_name}</p> </div> </div> </div> )} </div> )}
 
           {activeTab === 'promotions' && (
             <div className="space-y-6 animate-in fade-in">
@@ -707,12 +749,12 @@ const HeadTeacherDashboard = () => {
                     <label className="text-xs font-bold text-gray-500 uppercase">From Class</label>
                     <select value={promoFromBase} onChange={e => { setPromoFromBase(e.target.value); setPromoFromArm(""); }} className="w-full p-3 bg-white border rounded-xl outline-none focus:border-emerald-500">
                       <option value="">Select Class</option>
-                      {Object.keys(CLASS_ARMS).map(c => <option key={c}>{c}</option>)}
+                      {Object.keys(classArmsMap).map(c => <option key={c} value={c}>{c}</option>)}
                     </select>
-                    {CLASS_ARMS[promoFromBase]?.length > 0 && (
+                    {classArmsMap[promoFromBase]?.length > 0 && (
                       <select value={promoFromArm} onChange={e => setPromoFromArm(e.target.value)} className="w-full p-3 bg-white border rounded-xl outline-none focus:border-emerald-500">
                         <option value="">All Arms</option>
-                        {CLASS_ARMS[promoFromBase].map(a => <option key={a}>{a}</option>)}
+                        {classArmsMap[promoFromBase].map(a => <option key={a} value={a}>{a}</option>)}
                       </select>
                     )}
                   </div>
@@ -720,12 +762,26 @@ const HeadTeacherDashboard = () => {
                   {/* TO */}
                   <div className="p-4 bg-emerald-50 rounded-xl border border-emerald-200 space-y-3">
                     <label className="text-xs font-bold text-gray-500 uppercase">Promote To</label>
-                    <select value={promoToBase} onChange={e => setPromoToBase(e.target.value)} className="w-full p-3 bg-white border rounded-xl outline-none focus:border-emerald-500">
+                    <select
+                      value={promoToBase}
+                      onChange={e => setPromoToBase(e.target.value)}
+                      className="w-full p-3 bg-white border rounded-xl outline-none focus:border-emerald-500"
+                    >
                       <option value="">Select Destination</option>
-                      {Object.keys(CLASS_ARMS).filter(c => c !== promoFromBase).map(c => <option key={c}>{c}</option>)}
+                      {destinationClassOptions.map(c => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
                       <option value="GRADUATE">Graduate</option>
                     </select>
-                    {destHasArms && <p className="text-xs text-emerald-700">Assign an arm to each student below.</p>}
+                    {destHasArms && (
+                      <p className="text-xs text-emerald-700">
+                        {promoToBase === promoFromBase
+                          ? `Reassigning arms within ${promoToBase} — pick the new arm for each student below.`
+                          : "Assign an arm to each student below."}
+                      </p>
+                    )}
                   </div>
                 </div>
 
@@ -735,7 +791,7 @@ const HeadTeacherDashboard = () => {
                     <span className="text-sm font-bold text-emerald-900">Quick assign:</span>
                     <select value={bulkArm} onChange={e => setBulkArm(e.target.value)} className="p-2 bg-white border rounded-lg outline-none">
                       <option value="">Select Arm</option>
-                      {destArms.map(a => <option key={a}>{a}</option>)}
+                      {destArms.map(a => <option key={a} value={a}>{a}</option>)}
                     </select>
                     <button
                       type="button"
@@ -808,7 +864,7 @@ const HeadTeacherDashboard = () => {
                                     className={`p-2 border rounded-lg outline-none text-sm ${promoArmMap[s.id] ? 'bg-white' : 'bg-red-50 border-red-300'}`}
                                   >
                                     <option value="">Select arm</option>
-                                    {destArms.map(a => <option key={a}>{a}</option>)}
+                                    {destArms.map(a => <option key={a} value={a}>{a}</option>)}
                                   </select>
                                 ) : (
                                   <span className="font-bold text-emerald-800">{promoToBase || '—'}</span>
@@ -857,9 +913,9 @@ const HeadTeacherDashboard = () => {
             </div>
           )}
 
-          {activeTab === 'reg-staff' && ( <div className="bg-white p-6 md:p-8 rounded-3xl shadow-sm border border-emerald-100 max-w-2xl animate-in fade-in"> <h2 className="text-2xl font-bold text-gray-800 mb-6">Register Primary Teacher</h2> <form onSubmit={handleRegisterStaff} className="space-y-6"> <div className="grid grid-cols-1 md:grid-cols-2 gap-6"> <div className="space-y-2"><label className="text-sm font-bold text-gray-700">Full Name</label><input required type="text" value={staffForm.name} onChange={e => setStaffForm({...staffForm, name: e.target.value})} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none" placeholder="Mr. Name" /></div> <div className="space-y-2 md:col-span-2"><label className="text-sm font-bold text-gray-700">Email (Auto)</label><input readOnly value={staffForm.email} className="w-full p-3 bg-gray-100 border rounded-xl text-gray-500 outline-none" /></div> <div className="space-y-2"><label className="text-sm font-bold text-gray-700">Assign Class (Optional)</label><select value={staffBaseClass} onChange={e => { setStaffBaseClass(e.target.value); setStaffArm(""); }} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none"><option value="">Subject Teacher Only</option>{Object.keys(CLASS_ARMS).map(c=><option key={c}>{c}</option>)}</select></div> {CLASS_ARMS[staffBaseClass]?.length > 0 ? ( <div className="space-y-2"><label className="text-sm font-bold text-gray-700">Assign Arm</label><select value={staffArm} onChange={e => setStaffArm(e.target.value)} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none"><option value="">Select Arm</option>{CLASS_ARMS[staffBaseClass].map(a=><option key={a}>{a}</option>)}</select></div> ) : <div></div>} </div> <button disabled={loading} type="submit" className="w-full py-4 bg-emerald-800 text-white font-bold rounded-xl shadow-lg hover:bg-emerald-900">{loading ? 'Creating...' : 'Register Teacher'}</button> </form> </div> )}
+          {activeTab === 'reg-staff' && ( <div className="bg-white p-6 md:p-8 rounded-3xl shadow-sm border border-emerald-100 max-w-2xl animate-in fade-in"> <h2 className="text-2xl font-bold text-gray-800 mb-6">Register Primary Teacher</h2> <form onSubmit={handleRegisterStaff} className="space-y-6"> <div className="grid grid-cols-1 md:grid-cols-2 gap-6"> <div className="space-y-2"><label className="text-sm font-bold text-gray-700">Full Name</label><input required type="text" value={staffForm.name} onChange={e => setStaffForm({...staffForm, name: e.target.value})} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none" placeholder="Mr. Name" /></div> <div className="space-y-2 md:col-span-2"><label className="text-sm font-bold text-gray-700">Email (Auto)</label><input readOnly value={staffForm.email} className="w-full p-3 bg-gray-100 border rounded-xl text-gray-500 outline-none" /></div> <div className="space-y-2"><label className="text-sm font-bold text-gray-700">Assign Class (Optional)</label><select value={staffBaseClass} onChange={e => { setStaffBaseClass(e.target.value); setStaffArm(""); }} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none"><option value="">Subject Teacher Only</option>{Object.keys(classArmsMap).map(c=><option key={c} value={c}>{c}</option>)}</select></div> {classArmsMap[staffBaseClass]?.length > 0 ? ( <div className="space-y-2"><label className="text-sm font-bold text-gray-700">Assign Arm</label><select value={staffArm} onChange={e => setStaffArm(e.target.value)} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none"><option value="">Select Arm</option>{classArmsMap[staffBaseClass].map(a=><option key={a} value={a}>{a}</option>)}</select></div> ) : <div></div>} </div> <button disabled={loading} type="submit" className="w-full py-4 bg-emerald-800 text-white font-bold rounded-xl shadow-lg hover:bg-emerald-900">{loading ? 'Creating...' : 'Register Teacher'}</button> </form> </div> )}
           
-          {activeTab === 'reg-student' && ( <div className="bg-white p-6 md:p-8 rounded-3xl shadow-sm border border-emerald-100 max-w-2xl animate-in fade-in"> <h2 className="text-2xl font-bold text-gray-800 mb-6">Register Primary Student</h2> <form onSubmit={handleRegisterStudent} className="space-y-6"> <div className="grid grid-cols-1 md:grid-cols-2 gap-6"> <div className="space-y-2 md:col-span-2"><label className="text-sm font-bold text-gray-700">Full Name</label><input required type="text" value={studentForm.name} onChange={e => setStudentForm({...studentForm, name: e.target.value})} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none" /></div> <div className="space-y-2"><label className="text-sm font-bold text-gray-700">Gender</label><select required value={studentForm.gender} onChange={e => setStudentForm({...studentForm, gender: e.target.value})} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none"><option value="">Select</option><option>Male</option><option>Female</option></select></div> <div className="space-y-2"><label className="text-sm font-bold text-gray-700">DOB</label><input required type="date" value={studentForm.dob} onChange={e => setStudentForm({...studentForm, dob: e.target.value})} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none" /></div> <div className="space-y-2"><label className="text-sm font-bold text-gray-700">Class</label><select required value={studentBaseClass} onChange={e => { setStudentBaseClass(e.target.value); setStudentArm(""); }} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none"><option value="">Select</option>{Object.keys(CLASS_ARMS).map(c=><option key={c}>{c}</option>)}</select></div> {CLASS_ARMS[studentBaseClass]?.length > 0 ? ( <div className="space-y-2"><label className="text-sm font-bold text-gray-700">Arm</label><select required value={studentArm} onChange={e => setStudentArm(e.target.value)} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none"><option value="">Select Arm</option>{CLASS_ARMS[studentBaseClass].map(a=><option key={a}>{a}</option>)}</select></div> ) : <div></div>} <div className="space-y-2 md:col-span-2"><label className="text-sm font-bold text-gray-700">Admission Number</label><div className="flex gap-2"><input required type="text" value={studentForm.admission_no} onChange={e => setStudentForm({...studentForm, admission_no: e.target.value})} className="w-full p-3 bg-gray-50 border rounded-xl focus:ring-2 focus:ring-emerald-600 outline-none" placeholder="e.g. CIS/24/1707" /><button type="button" onClick={generateAdmissionNo} className="p-3 bg-emerald-100 text-emerald-700 font-bold rounded-xl whitespace-nowrap hover:bg-emerald-200 transition-colors">Auto Gen</button></div></div> <div className="space-y-2"><label className="text-sm font-bold text-gray-700">Parent Phone 1</label><input required type="tel" value={studentForm.parent_phone} onChange={e => setStudentForm({...studentForm, parent_phone: e.target.value})} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none" /></div> <div className="space-y-2"><label className="text-sm font-bold text-gray-700">Parent Phone 2</label><input type="tel" value={studentForm.parent_phone_2} onChange={e => setStudentForm({...studentForm, parent_phone_2: e.target.value})} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none" /></div> </div> <button disabled={loading} type="submit" className="w-full py-4 bg-emerald-800 text-white font-bold rounded-xl shadow-lg hover:bg-emerald-900">{loading ? 'Registering...' : 'Register Student'}</button> </form> </div> )}
+          {activeTab === 'reg-student' && ( <div className="bg-white p-6 md:p-8 rounded-3xl shadow-sm border border-emerald-100 max-w-2xl animate-in fade-in"> <h2 className="text-2xl font-bold text-gray-800 mb-6">Register Primary Student</h2> <form onSubmit={handleRegisterStudent} className="space-y-6"> <div className="grid grid-cols-1 md:grid-cols-2 gap-6"> <div className="space-y-2 md:col-span-2"><label className="text-sm font-bold text-gray-700">Full Name</label><input required type="text" value={studentForm.name} onChange={e => setStudentForm({...studentForm, name: e.target.value})} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none" /></div> <div className="space-y-2"><label className="text-sm font-bold text-gray-700">Gender</label><select required value={studentForm.gender} onChange={e => setStudentForm({...studentForm, gender: e.target.value})} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none"><option value="">Select</option><option>Male</option><option>Female</option></select></div> <div className="space-y-2"><label className="text-sm font-bold text-gray-700">DOB</label><input required type="date" value={studentForm.dob} onChange={e => setStudentForm({...studentForm, dob: e.target.value})} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none" /></div> <div className="space-y-2"><label className="text-sm font-bold text-gray-700">Class</label><select required value={studentBaseClass} onChange={e => { setStudentBaseClass(e.target.value); setStudentArm(""); }} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none"><option value="">Select</option>{Object.keys(classArmsMap).map(c=><option key={c} value={c}>{c}</option>)}</select></div> {classArmsMap[studentBaseClass]?.length > 0 ? ( <div className="space-y-2"><label className="text-sm font-bold text-gray-700">Arm</label><select required value={studentArm} onChange={e => setStudentArm(e.target.value)} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none"><option value="">Select Arm</option>{classArmsMap[studentBaseClass].map(a=><option key={a} value={a}>{a}</option>)}</select></div> ) : <div></div>} <div className="space-y-2 md:col-span-2"><label className="text-sm font-bold text-gray-700">Admission Number</label><div className="flex gap-2"><input required type="text" value={studentForm.admission_no} onChange={e => setStudentForm({...studentForm, admission_no: e.target.value})} className="w-full p-3 bg-gray-50 border rounded-xl focus:ring-2 focus:ring-emerald-600 outline-none" placeholder="e.g. CIS/24/1707" /><button type="button" onClick={generateAdmissionNo} className="p-3 bg-emerald-100 text-emerald-700 font-bold rounded-xl whitespace-nowrap hover:bg-emerald-200 transition-colors">Auto Gen</button></div></div> <div className="space-y-2"><label className="text-sm font-bold text-gray-700">Parent Phone 1</label><input required type="tel" value={studentForm.parent_phone} onChange={e => setStudentForm({...studentForm, parent_phone: e.target.value})} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none" /></div> <div className="space-y-2"><label className="text-sm font-bold text-gray-700">Parent Phone 2</label><input type="tel" value={studentForm.parent_phone_2} onChange={e => setStudentForm({...studentForm, parent_phone_2: e.target.value})} className="w-full p-3 bg-gray-50 border rounded-xl focus:border-emerald-500 outline-none" /></div> </div> <button disabled={loading} type="submit" className="w-full py-4 bg-emerald-800 text-white font-bold rounded-xl shadow-lg hover:bg-emerald-900">{loading ? 'Registering...' : 'Register Student'}</button> </form> </div> )}
           
           {activeTab === 'updates' && ( <div className="space-y-6 animate-in fade-in"> <h1 className="text-2xl font-bold text-gray-800">Manage News & Updates</h1> <div className="bg-white p-6 rounded-2xl shadow-sm border border-emerald-100 flex flex-col md:flex-row gap-4 items-end"><div className="w-full"><label className="text-xs font-bold text-gray-400 uppercase">Title</label><input type="text" className="w-full p-3 bg-gray-50 border rounded-xl" placeholder="e.g. Inter-House Sports" value={newUpdate.title} onChange={e => setNewUpdate({...newUpdate, title: e.target.value})} /></div><div className="w-full md:w-48"><label className="text-xs font-bold text-gray-400 uppercase">Category</label><select className="w-full p-3 bg-gray-50 border rounded-xl" value={newUpdate.category} onChange={e => setNewUpdate({...newUpdate, category: e.target.value})}><option>Event</option><option>Holiday</option><option>Admission</option><option>News</option></select></div><div className="w-full md:w-48"><label className="text-xs font-bold text-gray-400 uppercase">Date</label><input type="date" className="w-full p-3 bg-gray-50 border rounded-xl" value={newUpdate.event_date} onChange={e => setNewUpdate({...newUpdate, event_date: e.target.value})} /></div><button onClick={postUpdate} disabled={loading} className="px-6 py-3 bg-emerald-600 text-white font-bold rounded-xl hover:bg-emerald-700 flex items-center gap-2">{loading ? 'Posting...' : <><Plus size={18}/> Post</>}</button></div> <div className="bg-white rounded-2xl shadow-sm border border-emerald-100 overflow-hidden"><table className="w-full text-left text-sm"><thead className="bg-emerald-50 text-emerald-900 border-b border-emerald-100"><tr><th className="p-4">Title</th><th className="p-4">Category</th><th className="p-4">Date</th><th className="p-4 text-right">Action</th></tr></thead><tbody className="divide-y divide-emerald-50">{updates.map(update => (<tr key={update.id} className="hover:bg-emerald-50/50"><td className="p-4 font-bold">{update.title}</td><td className="p-4"><span className="bg-emerald-100 text-emerald-800 px-2 py-1 rounded text-xs font-bold">{update.category}</span></td><td className="p-4 text-gray-500">{new Date(update.event_date).toDateString()}</td><td className="p-4 text-right"><CitadelHoldButton size="sm" icon={<Trash2 size={14} />} hint="Press and hold to remove this update" doneLabel="Removed" onHold={() => deleteUpdate(update.id)}>Hold</CitadelHoldButton></td></tr>))}{updates.length === 0 && <tr><td colSpan={4} className="p-8 text-center text-gray-400">No updates posted yet.</td></tr>}</tbody></table></div> </div> )}
           
