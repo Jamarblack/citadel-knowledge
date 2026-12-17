@@ -42,6 +42,7 @@ const StudentDashboard = () => {
   const [loading, setLoading] = useState(false);
   const [selectedTerm, setSelectedTerm] = useState(""); 
   const [selectedSession, setSelectedSession] = useState("");
+  const [availableSessions, setAvailableSessions] = useState<string[]>([]);
   const [results, setResults] = useState<any[]>([]);
   const [reportDetails, setReportDetails] = useState<any>(null);
   const [nextTermBegins, setNextTermBegins] = useState("");
@@ -71,8 +72,13 @@ const StudentDashboard = () => {
     const step = (t: string) => setLoadSteps(p => [...p, t]);
 
     const { data: settings } = await supabase.from('school_settings').select('*').single(); 
-    let currentSession = "2025/2026"; let currentTerm = "2nd Term"; 
-    if (settings) { currentSession = settings.current_session; currentTerm = settings.current_term; setSelectedSession(currentSession); setSelectedTerm(currentTerm); } 
+    let currentSession = "2025/2026";
+    let currentTerm = "2nd Term"; 
+    if (settings) {
+      currentSession = settings.current_session;
+      currentTerm = settings.current_term;
+    }
+
     const { data: config } = await supabase.from('school_config').select('*').limit(1).maybeSingle(); 
     if (config) setNextTermBegins(config.next_term_begins); 
 
@@ -80,8 +86,37 @@ const StudentDashboard = () => {
     const { data: profile } = await supabase.from('students').select('*').eq('id', id).single(); 
     if (profile) {
       setStudentProfile(profile);
+
+      // Fetch only sessions that have approved results for this student
+      const { data: sessionRows } = await supabase
+        .from('results')
+        .select('session')
+        .eq('student_id', profile.id)
+        .eq('status', 'approved');
+
+      const uniqueSessions = Array.from(
+        new Set(
+          (sessionRows || [])
+            .map((row: any) => (row.session || '').trim())
+            .filter(Boolean)
+        )
+      ).sort((a, b) => b.localeCompare(a));
+
+      setAvailableSessions(uniqueSessions);
+
+      const defaultSession = uniqueSessions.includes(currentSession)
+        ? currentSession
+        : (uniqueSessions[0] || currentSession);
+
+      setSelectedSession(defaultSession);
+      setSelectedTerm(currentTerm);
+
       step('Fetching your results');
-      await fetchResults(profile.id, currentTerm, currentSession, profile.current_class);
+      if (defaultSession) {
+        await fetchResults(profile.id, currentTerm, defaultSession, profile.current_class);
+      } else {
+        setHasChecked(true);
+      }
     } 
   };
 
@@ -197,8 +232,48 @@ const StudentDashboard = () => {
            <>
            {activeTab === 'result' && (
              <div className="animate-in fade-in space-y-6">
-                <div className="flex flex-col md:flex-row justify-between md:items-end gap-4 print-hide"> <div> <h1 className="text-3xl md:text-4xl font-black text-gray-900 tracking-tight">Result Checker</h1> <p className="text-gray-500 font-medium mt-1">View and print your official termly report card.</p> </div> </div>
-                <div className="bg-white p-4 md:p-6 rounded-2xl shadow-sm border-l-4 border-[#FFD700] flex flex-col md:flex-row gap-4 items-end print-hide"> <div className="w-full md:flex-1"><label className="text-xs font-black text-gray-400 uppercase tracking-widest mb-2 block">Session</label><select value={selectedSession} onChange={(e) => setSelectedSession(e.target.value)} className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl font-bold text-gray-900 outline-none"><option>2025/2026</option><option>2024/2025</option></select></div> <div className="w-full md:flex-1"><label className="text-xs font-black text-gray-400 uppercase tracking-widest mb-2 block">Term</label><select value={selectedTerm} onChange={(e) => setSelectedTerm(e.target.value)} className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl font-bold text-gray-900 outline-none"><option>1st Term</option><option>2nd Term</option><option>3rd Term</option></select></div> <button onClick={() => fetchResults(studentProfile.id, selectedTerm, selectedSession, studentProfile.current_class)} disabled={loading || !studentProfile} className="w-full md:w-auto px-8 py-3 bg-red-600 text-white font-black rounded-xl shadow-lg hover:bg-red-700 transition-all uppercase tracking-wider disabled:opacity-50">{loading ? 'Checking...' : 'Check Result'}</button> </div>
+                <div className="flex flex-col md:flex-row justify-between md:items-end gap-4 print-hide">
+                  <div>
+                    <h1 className="text-3xl md:text-4xl font-black text-gray-900 tracking-tight">Result Checker</h1>
+                    <p className="text-gray-500 font-medium mt-1">View and print your official termly report card.</p>
+                  </div>
+                </div>
+                <div className="bg-white p-4 md:p-6 rounded-2xl shadow-sm border-l-4 border-[#FFD700] flex flex-col md:flex-row gap-4 items-end print-hide">
+                  <div className="w-full md:flex-1">
+                    <label className="text-xs font-black text-gray-400 uppercase tracking-widest mb-2 block">Session</label>
+                    <select
+                      value={selectedSession}
+                      onChange={(e) => setSelectedSession(e.target.value)}
+                      disabled={availableSessions.length === 0}
+                      className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl font-bold text-gray-900 outline-none disabled:opacity-50"
+                    >
+                      {availableSessions.length === 0 ? (
+                        <option value="">No sessions with results</option>
+                      ) : (
+                        availableSessions.map((session) => (
+                          <option key={session} value={session}>
+                            {session}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </div>
+                  <div className="w-full md:flex-1">
+                    <label className="text-xs font-black text-gray-400 uppercase tracking-widest mb-2 block">Term</label>
+                    <select value={selectedTerm} onChange={(e) => setSelectedTerm(e.target.value)} className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl font-bold text-gray-900 outline-none">
+                      <option>1st Term</option>
+                      <option>2nd Term</option>
+                      <option>3rd Term</option>
+                    </select>
+                  </div>
+                  <button
+                    onClick={() => fetchResults(studentProfile.id, selectedTerm, selectedSession, studentProfile.current_class)}
+                    disabled={loading || !studentProfile || !selectedSession}
+                    className="w-full md:w-auto px-8 py-3 bg-red-600 text-white font-black rounded-xl shadow-lg hover:bg-red-700 transition-all uppercase tracking-wider disabled:opacity-50"
+                  >
+                    {loading ? 'Checking...' : 'Check Result'}
+                  </button>
+                </div>
 
                 {loading && (
                   <div className="print-hide"><CitadelLoader block theme="red" label="Fetching your result…" /></div>
@@ -344,7 +419,6 @@ const StudentDashboard = () => {
                                       <div className="border-2 border-black flex"><div className="bg-red-700 text-white font-bold p-2 print:p-0.5 w-1/2 flex items-center uppercase text-[10px] sm:text-xs print:text-[7px]">Overall Average</div><div className="p-2 print:p-0.5 font-black text-center flex-1 text-red-600 text-base sm:text-lg print:text-[10px]">{term3Average}%</div></div> 
                                     </>
                                   )}
-                                  
                                   
                                   <div className="border-2 border-black"><div className="bg-gray-200 text-black font-bold p-1 print:py-0.5 text-center border-b-2 border-black uppercase text-[10px] sm:text-xs print:text-[7px]">Attendance</div><div className="p-2 print:p-0.5 space-y-1 print:space-y-0 text-[10px] sm:text-xs print:text-[7px]"><div className="flex justify-between font-medium"><span>Days School Opened:</span> <span className="font-bold">{reportDetails?.days_school_open || '-'}</span></div><div className="flex justify-between font-medium"><span>Days Present:</span> <span className="font-bold">{reportDetails?.days_present || '-'}</span></div><div className="flex justify-between font-medium"><span>Days Absent:</span> <span className="font-bold">{reportDetails?.days_absent || '-'}</span></div></div></div> 
                                </div> 
