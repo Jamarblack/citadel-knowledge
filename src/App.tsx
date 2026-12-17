@@ -1,6 +1,7 @@
 import { BrowserRouter as Router, Routes, Route } from "react-router-dom";
 import { Toaster } from "sonner";
 import { HelmetProvider } from 'react-helmet-async';
+import { Analytics } from '@vercel/analytics/react';
 
 import LandingPage from "@/pages/LandingPage";
 import StaffLogin from "@/pages/StaffLogin";
@@ -42,6 +43,7 @@ function App() {
         </Routes>
         <Toaster position="top-right" />
       </Router>
+      <Analytics />
     </HelmetProvider>
   );
 }
